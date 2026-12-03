@@ -4,8 +4,8 @@ param(
     [switch]$RequireInteractive,
     [switch]$RequireFlash,
     [switch]$ObserveSuppressedSignals,
-    [switch]$ExerciseWeChatBadge,
-    [switch]$RequireWeChatBadge
+    [switch]$ExerciseTrayBadges,
+    [switch]$RequireTrayBadges
 )
 
 $ErrorActionPreference = 'Stop'
@@ -184,13 +184,13 @@ Add-Type -TypeDefinition $nativeSource
 
 $badgeFixtureSource = @'
 
-public static class WeChatBadgeSmokeFixture {
+public static class TrayBadgeSmokeFixture {
     [DllImport("user32.dll")] static extern bool DestroyIcon(IntPtr icon);
 
-    static IntPtr MakeIcon(bool red) {
+    static IntPtr MakeIcon(bool red, bool blue) {
         using (var bmp = new System.Drawing.Bitmap(32, 32, System.Drawing.Imaging.PixelFormat.Format32bppArgb)) {
             using (var graphics = System.Drawing.Graphics.FromImage(bmp)) {
-                graphics.Clear(System.Drawing.Color.FromArgb(255, 24, 162, 70));
+                graphics.Clear(blue ? System.Drawing.Color.FromArgb(255, 20, 122, 216) : System.Drawing.Color.FromArgb(255, 24, 162, 70));
                 if (red) {
                     using (var brush = new System.Drawing.SolidBrush(System.Drawing.Color.FromArgb(255, 240, 22, 28))) {
                         graphics.FillEllipse(brush, 21, 21, 9, 9);
@@ -209,17 +209,19 @@ public static class WeChatBadgeSmokeFixture {
     public static int Main() {
         IntPtr owner = DockSmokeNative.MakeTrayFixture(DockSmokeNative.PrimaryWorkArea(), false);
         if (owner == IntPtr.Zero) { Reply("fixture-unavailable"); return 1; }
-        IntPtr clean = IntPtr.Zero, badge = IntPtr.Zero;
+        IntPtr clean = IntPtr.Zero, badge = IntPtr.Zero, blue = IntPtr.Zero;
         try {
-            clean = MakeIcon(false);
-            badge = MakeIcon(true);
+            clean = MakeIcon(false, false);
+            badge = MakeIcon(true, false);
+            blue = MakeIcon(false, true);
             if (!DockSmokeNative.TrayBitmap(owner, 0, clean)) { Reply("shell-declined-add"); return 1; }
             Reply("ready");
             string command;
             while ((command = Console.ReadLine()) != null && command != "quit") {
                 DockSmokeNative.PumpMessages();
-                if (command == "red" || command == "clean") {
-                    Reply(DockSmokeNative.TrayBitmap(owner, 1, command == "red" ? badge : clean) ? "ok" : "shell-declined-modify");
+                if (command == "red" || command == "clean" || command == "blue") {
+                    IntPtr frame = command == "red" ? badge : command == "blue" ? blue : clean;
+                    Reply(DockSmokeNative.TrayBitmap(owner, 1, frame) ? "ok" : "shell-declined-modify");
                 }
             }
             return 0;
@@ -227,6 +229,7 @@ public static class WeChatBadgeSmokeFixture {
             DockSmokeNative.TrayBitmap(owner, 2, IntPtr.Zero);
             if (clean != IntPtr.Zero) DestroyIcon(clean);
             if (badge != IntPtr.Zero) DestroyIcon(badge);
+            if (blue != IntPtr.Zero) DestroyIcon(blue);
             DockSmokeNative.DestroyWindow(owner);
         }
     }
@@ -387,7 +390,7 @@ function Invoke-TrayBalloon([bool]$Visible) {
 
 function Read-BadgeFixture([Diagnostics.Process]$Process) {
     $line = $Process.StandardOutput.ReadLineAsync()
-    if (-not $line.Wait(8000)) { throw 'The WeChat.exe tray fixture did not answer.' }
+    if (-not $line.Wait(8000)) { throw 'The tray badge fixture did not answer.' }
     return $line.GetAwaiter().GetResult()
 }
 
@@ -397,9 +400,9 @@ function Set-BadgeFixtureFrame([Diagnostics.Process]$Process, [string]$Frame) {
     Read-BadgeFixture $Process
 }
 
-function Invoke-WeChatBadge {
-    $source = 'WeChatTrayBadge'
-    $outcome = [ordered]@{ status = 'not-started'; badge = $null; suppression = $null; sameFrameQuiet = $false; clearingQuiet = $false }
+function Invoke-TrayBadge([string]$Executable) {
+    $source = 'TrayBadge'
+    $outcome = [ordered]@{ executable = $Executable; status = 'not-started'; badge = $null; suppression = $null; sameFrameQuiet = $false; clearingQuiet = $false; nonRedQuiet = $null }
     $state = [DockSmokeNative]::NotificationState()
     $observeSuppression = $ObserveSuppressedSignals -and $state -ne 5
     if ($state -ne 5 -and -not $observeSuppression) {
@@ -412,9 +415,9 @@ function Invoke-WeChatBadge {
         return $outcome
     }
 
-    $fixtureDir = (New-Item -ItemType Directory -Path (Join-Path $config 'badge-fixture')).FullName
+    $fixtureDir = (New-Item -ItemType Directory -Path (Join-Path $config "badge-$Executable")).FullName
     $fixtureSource = Join-Path $fixtureDir 'tray-badge.cs'
-    $fixtureExe = Join-Path $fixtureDir 'WeChat.exe'
+    $fixtureExe = Join-Path $fixtureDir $Executable
     $process = $null
     try {
         ($nativeSource + $badgeFixtureSource) | Set-Content -LiteralPath $fixtureSource -Encoding utf8
@@ -437,6 +440,19 @@ function Invoke-WeChatBadge {
         }
         Start-Sleep -Milliseconds 800
         if ((Get-BannerLogCount 'received' $source) -gt $beforeBaseline) { throw 'A clean initial tray icon emitted an unread-badge signal.' }
+        if ($Executable -eq 'DockSample.exe') {
+            foreach ($nonRedFrame in @('blue', 'clean')) {
+                if ((Set-BadgeFixtureFrame $process $nonRedFrame) -ne 'ok') {
+                    $outcome.status = 'shell-declined-non-red-frame'
+                    return $outcome
+                }
+                Start-Sleep -Milliseconds 800
+                if ((Get-BannerLogCount 'received' $source) -ne $beforeBaseline) {
+                    throw 'Replacing the tray icon with a non-red frame emitted an unread-badge signal.'
+                }
+            }
+            $outcome.nonRedQuiet = $true
+        }
 
         $receivedBefore = Get-BannerLogCount 'received' $source
         $suppressedBefore = @(Get-BannerSuppressionStates $source).Count
@@ -511,7 +527,7 @@ $report = [ordered]@{
     flashSuppression = $null
     trayHidden = $null
     trayVisible = $null
-    weChatBadge = $null
+    trayBadges = @()
 }
 $dock = $null
 $pipe = $null
@@ -526,7 +542,7 @@ try {
     if ($session -eq 0 -or -not $report.interactive -or $desktop -ne 'Default' -or $work.Width -lt 400 -or $work.Height -lt 200) {
         $report.status = 'skipped-no-interactive-desktop'
         $message = "Dock GUI smoke needs an unlocked interactive desktop. Session=$session, desktop='$desktop', work area=$($work.Width)x$($work.Height)."
-        if ($RequireInteractive -or $RequireFlash -or $RequireWeChatBadge) { throw $message }
+        if ($RequireInteractive -or $RequireFlash -or $RequireTrayBadges) { throw $message }
         Write-Warning $message
         return
     }
@@ -615,12 +631,24 @@ shell_tray_host = true
     $report.trayHidden = Invoke-TrayBalloon $false
     $report.trayVisible = Invoke-TrayBalloon $true
     Write-Host "TrayBalloon smoke status (hidden, visible): $($report.trayHidden.status), $($report.trayVisible.status)."
-    if ($ExerciseWeChatBadge -or $RequireWeChatBadge) {
-        $report.weChatBadge = Invoke-WeChatBadge
-        $badgeStatus = $report.weChatBadge.status
-        Write-Host "WeChat tray badge smoke status: $badgeStatus; repeat quiet=$($report.weChatBadge.sameFrameQuiet), clear quiet=$($report.weChatBadge.clearingQuiet)."
-        if ($RequireWeChatBadge -and $badgeStatus -notin @('passed', 'received-and-suppressed')) {
-            throw "The required WeChat tray badge signal was not confirmed: $badgeStatus."
+    if ($ExerciseTrayBadges -or $RequireTrayBadges) {
+        foreach ($executable in @('ChatFixture.exe', 'WorkChatFixture.exe', 'DockSample.exe')) {
+            try {
+                $badge = Invoke-TrayBadge $executable
+            } catch {
+                $badge = [ordered]@{ executable = $executable; status = 'failed'; error = $_.Exception.Message; sameFrameQuiet = $false; clearingQuiet = $false; nonRedQuiet = $null }
+            }
+            $report.trayBadges += $badge
+            Write-Host "Tray badge smoke for $($badge.executable): $($badge.status), repeat quiet=$($badge.sameFrameQuiet), clear quiet=$($badge.clearingQuiet)."
+            if ($executable -eq 'DockSample.exe') { Write-Host "Non-red icon replacement quiet=$($badge.nonRedQuiet)." }
+        }
+        $failures = @($report.trayBadges | Where-Object {
+            $_.status -notin @('passed', 'received-and-suppressed') -or -not $_.sameFrameQuiet -or -not $_.clearingQuiet -or
+            ($_.executable -eq 'DockSample.exe' -and -not $_.nonRedQuiet)
+        })
+        if ($RequireTrayBadges -and $failures.Count -gt 0) {
+            $statuses = ($failures | ForEach-Object { "$($_.executable)=$($_.status)" }) -join ', '
+            throw "Required tray badge checks did not pass: $statuses."
         }
     }
     $report.status = 'passed'
