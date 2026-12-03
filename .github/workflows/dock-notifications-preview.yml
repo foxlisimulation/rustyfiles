@@ -9,9 +9,9 @@ permissions:
   contents: read
 
 env:
-  SOURCE_COMMIT: 55b617577dc268a5267a865296fe84b380f34688
-  ZIP_NAME: RustyFiles-Dock-Notifications-Windows-x64-Portable.zip
-  RELEASE_TAG: dock-notifications-55b6175
+  SOURCE_COMMIT: 906a601d8c803ddf4d03ce8a77312386e6010d13
+  ZIP_NAME: RustyFiles-Dock-Notifications-v2-Windows-x64-Portable.zip
+  RELEASE_TAG: dock-notifications-tray-906a601
 
 jobs:
   windows-x64:
@@ -24,6 +24,7 @@ jobs:
           ref: ${{ env.SOURCE_COMMIT }}
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
       - name: Build Windows x64 release
         run: cargo build --release --locked -p rf-app -p rf-dialog -p rf-shellguard
       - name: Package and verify the portable ZIP
@@ -83,5 +84,5 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           sha256=$(sha256sum "$ZIP_NAME" | cut -d' ' -f1)
-          printf '%s\n\n' 'Windows x64 portable preview of the Dock notification branch.' 'Extract the ZIP and run `current/rustyfiles.exe`. Enable Dock in Settings.' "Source commit: $SOURCE_COMMIT" "SHA-256: $sha256" > release-notes.md
-          gh release create "$RELEASE_TAG" "$ZIP_NAME" --target "$SOURCE_COMMIT" --prerelease --latest=false --title 'RustyFiles Dock Notifications · Windows x64 Preview' --notes-file release-notes.md
+          printf '%s\n\n' 'Windows x64 portable preview with support for notification signals from apps hidden in the system tray.' 'Extract the ZIP and run `current/rustyfiles.exe`. Enable Dock in Settings.' "Source commit: $SOURCE_COMMIT" "SHA-256: $sha256" > release-notes.md
+          gh release create "$RELEASE_TAG" "$ZIP_NAME" --target "$SOURCE_COMMIT" --prerelease --latest=false --title 'RustyFiles Dock Notifications · Windows x64 Preview 2' --notes-file release-notes.md
