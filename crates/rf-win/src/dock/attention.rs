@@ -1,4 +1,4 @@
-//! Which windows are asking for attention: the dock puts a dot on their app's icon until they are switched to.
+//! Which windows are asking for attention: the dock shows a banner on the first flash and a dot until the app is switched to.
 //!
 //! WHY (on the rustyfiles Discord: "it's hard to see when I get a notification. I'd love it if (1) or a dot could appear over the
 //! application itself, so if I get a DM from discord I can see it"). A program that wants the user (Discord on a direct message, a
@@ -23,7 +23,7 @@ const HSHELL_FLASH: usize = 0x8006;
 
 static WANTING: Mutex<Option<HashSet<isize>>> = Mutex::new(None);
 static STARTED: OnceLock<()> = OnceLock::new();
-static NOTIFY: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
+static NOTIFY: OnceLock<Box<dyn Fn(Option<isize>) + Send + Sync>> = OnceLock::new();
 
 /// What one shell message does to the set of windows that want attention; `true` when the set changed. `foreground` is the window in
 /// front when the message came: a window that flashes while it is in front is already seen.
@@ -41,8 +41,8 @@ pub fn wants(hwnd: isize) -> bool {
 }
 
 /// Starts listening (once per process; later calls do nothing). `changed` is called on the listener's thread whenever a window starts
-/// or stops wanting attention.
-pub fn start(changed: impl Fn() + Send + Sync + 'static) {
+/// or stops wanting attention. It receives the window that started wanting attention, or `None` when attention was cleared.
+pub fn start(changed: impl Fn(Option<isize>) + Send + Sync + 'static) {
     if STARTED.set(()).is_err() {
         return;
     }
@@ -101,11 +101,12 @@ unsafe extern "system" fn wndproc(hwnd: windows::Win32::Foundation::HWND, msg: u
         apply(guard.get_or_insert_with(HashSet::new), wp.0, lp.0, front)
     };
     if changed {
-        if wp.0 == HSHELL_FLASH {
-            log::debug!("dock: window {:#x} asks for attention", lp.0);
+        let flashed = (wp.0 == HSHELL_FLASH).then_some(lp.0);
+        if let Some(hwnd) = flashed {
+            log::debug!("dock: window {hwnd:#x} asks for attention");
         }
         if let Some(f) = NOTIFY.get() {
-            f();
+            f(flashed);
         }
     }
     LRESULT(0)
@@ -126,6 +127,7 @@ mod tests {
         assert!(!apply(&mut s, HSHELL_WINDOWACTIVATED, 30, 30), "another window to the front");
         assert!(apply(&mut s, HSHELL_RUDEAPPACTIVATED, 10, 10), "the user switched to it");
         assert!(s.is_empty());
+        assert!(apply(&mut s, HSHELL_FLASH, 10, 99), "a later flash can ask again");
         apply(&mut s, HSHELL_FLASH, 11, 99);
         assert!(apply(&mut s, HSHELL_WINDOWDESTROYED, 11, 99), "a closed window wants nothing");
         assert!(!apply(&mut s, HSHELL_FLASH, 0, 99), "no window, no dot");

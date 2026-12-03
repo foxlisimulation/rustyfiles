@@ -14,7 +14,8 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use futures::channel::mpsc::UnboundedSender;
+use futures::channel::mpsc::{self, Receiver, Sender, UnboundedSender};
+use rf_win::dock::winops::WinRef;
 use rf_win::tasklist::{self, Changes, Task, TaskWatch};
 
 /// The windows as the dock groups them (`rf_win::dock::identity::running_groups`).
@@ -26,11 +27,12 @@ const FRESH: Duration = Duration::from_secs(1);
 
 struct Feed {
     listeners: Vec<UnboundedSender<()>>,
+    attention_listeners: Vec<Sender<WinRef>>,
     /// Kept for as long as the process lives: the watch stops when this is dropped.
     watch: Option<TaskWatch>,
 }
 
-static FEED: Mutex<Feed> = Mutex::new(Feed { listeners: Vec::new(), watch: None });
+static FEED: Mutex<Feed> = Mutex::new(Feed { listeners: Vec::new(), attention_listeners: Vec::new(), watch: None });
 /// Counts the task-list events (a window came, went, was shown, hidden, minimised, restored or took the front).
 static EVENTS: AtomicU64 = AtomicU64::new(0);
 
@@ -49,11 +51,20 @@ pub fn subscribe(tx: UnboundedSender<()>) {
     if feed.watch.is_none() {
         // (a window that only changes its title is not news: the dock shows no titles)
         feed.watch = tasklist::watch(on_change).map_err(|e| log::warn!("dock: cannot watch the task windows: {e:#}")).ok();
-        // a window that asks for attention (or stops) is news too: its icon gets or loses its dot
-        rf_win::dock::attention::start(|| on_change(Changes { list: false, titles: false, active: true }));
         // Windows' notification banners stand right above the dock, not where Windows' own margin puts them
         rf_win::dock::toastpos::start();
     }
+    drop(feed);
+    // A window that asks for attention (or stops) is news too: its icon gets or loses its dot.
+    rf_win::dock::attention::start(publish_change);
+}
+
+/// A new request for attention from a background window. Repeated flashes are handled by the shell listener.
+pub(super) fn subscribe_attention() -> Receiver<WinRef> {
+    let (tx, rx) = mpsc::channel(16);
+    FEED.lock().unwrap_or_else(|p| p.into_inner()).attention_listeners.push(tx);
+    rf_win::dock::attention::start(publish_change);
+    rx
 }
 
 /// Called on the watch's background thread, at most once a frame.
@@ -61,11 +72,20 @@ fn on_change(changes: Changes) {
     if !(changes.list || changes.active) {
         return;
     }
+    publish_change(None);
+}
+
+fn publish_change(flashed: Option<isize>) {
+    let target = flashed.and_then(WinRef::of);
     EVENTS.fetch_add(1, Ordering::SeqCst);
     {
         let mut feed = FEED.lock().unwrap_or_else(|p| p.into_inner());
         // an island that is gone has dropped its receiver: it drops out of the list here
         feed.listeners.retain(|tx| tx.unbounded_send(()).is_ok());
+        if let Some(target) = target {
+            // A full queue drops this flash; the shell message thread must not wait for the UI.
+            feed.attention_listeners.retain_mut(|tx| !tx.try_send(target).is_err_and(|e| e.is_disconnected()));
+        }
     }
     // (the thin dock asks whether a maximised window is there; one atomic read when its setting is off)
     super::thin::task_changed();

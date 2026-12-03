@@ -932,6 +932,7 @@ fn region_differs(last: Option<&[hit::Part]>, parts: &[hit::Part]) -> bool {
 fn apply_visibility(mon: MonId, cx: &mut App) {
     let Some(host) = cx.try_global::<Host>() else { return };
     let Some(dock) = host.dock(mon) else { return };
+    let fullscreen = dock.fullscreen;
     let visible = !dock.fullscreen && !dock.tucked;
     let hwnds: Vec<isize> = dock.placed.iter().map(|p| p.hwnd).collect();
     let panel_here = host.active_dock().id == mon;
@@ -943,6 +944,9 @@ fn apply_visibility(mon: MonId, cx: &mut App) {
     // a panel above a hidden island would float on its own
     if !visible && panel_here {
         super::panel::close(rf_win::dock::panel::CloseCause::FullScreen, cx);
+    }
+    if fullscreen {
+        super::attention_popup::dismiss(cx);
     }
     // (a full-screen program takes the screen's corners too)
     super::corners::refresh(cx);
@@ -2048,6 +2052,7 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
     }
     // the clock's panel and the bell's panel (each only when its setting is on)
     super::panel::init_extra(cx);
+    super::attention_popup::start(cx);
     // what the right island's symbols follow all the time (sound, network)
     if let Some(right) = sys_right {
         // (the bell's dot: a count of the notifications, followed only with the setting on)

@@ -39,6 +39,7 @@
 
 pub mod actions;
 mod app_menu;
+mod attention_popup;
 mod backdrop;
 mod cal_view;
 mod cc_model;

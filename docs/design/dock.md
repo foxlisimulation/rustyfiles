@@ -1027,6 +1027,14 @@ setting switched on while the dock runs needs no special case.
 * Pure and tested (`rf_win::dock::calendar`, `cal_view.rs`): leap years (1900 no, 2000 yes, 2100 no), the weekday of every day of 1900 to
   2100, month grids for all seven first days of the week, adding days and months with the ends held, the names, the keys.
 
+### Notification banners
+
+Windows draws its own notification banners and handles their clicks. When a background app
+flashes its taskbar button, the Dock can also show a six-second banner with the app's name.
+Click it to bring the flashing window to the foreground, including restoring it if minimized.
+The banner leaves the focused window alone until clicked. The flash supplies a window handle,
+so the banner can take you to the app and displays no message text.
+
 ### The bell's panel (a click on the bell)
 
 * It shows the notifications other programs have posted, read through the WinRT `UserNotificationListener` WITHOUT package identity.

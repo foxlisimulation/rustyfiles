@@ -1964,6 +1964,8 @@ pub const EN: &[(&str, &str)] = &[
     ("Gerçek masaüstü korumalı: deneme kopyasına RUSTYFILES_DESKTOP_DIR verilmedi", "The real Desktop is protected: this test copy was not given RUSTYFILES_DESKTOP_DIR"),
     ("Bildirimler", "Notifications"),
     ("Bildirim yok", "No notifications"),
+    ("Uygulama bildirim gönderdi", "App needs your attention"),
+    ("Uygulamayı açmak için tıklayın", "Click to open the app"),
     ("Tümünü temizle", "Clear all"),
     ("şimdi", "now"),
     ("dün", "yesterday"),
