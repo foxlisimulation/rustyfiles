@@ -32,7 +32,7 @@
 //! only the owner tells the two apart. The owner is part of what a snapshot is, so the strip is told when it changes.
 //!
 //! LOGGING: counts and outcomes, never a tip, a name or a path.
-//! A separate feed passes notification owners to the Dock banner. Only balloon events and repeated WeChat icon changes qualify.
+//! A separate feed passes balloons, WeChat tray badge appearances and repeated WeChat icon changes to the Dock banner.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -50,9 +50,10 @@ use rf_win::tray_wire::click::{ClickOptions, HostEvent};
 use rf_win::tray_wire::{self as wire, IconKey as WireKey, Point};
 use rf_win::trayhost::model::Changes;
 use rf_win::trayhost::own_icons::{self, OwnButtons, Owner};
-use rf_win::trayhost::{ClickOutcome, ClickRequest, IconId, OwnerRef, Snapshot, TrayEvent, TrayView};
+use rf_win::trayhost::{ClickOutcome, ClickRequest, IconBitmap, IconId, OwnerRef, Snapshot, TrayEvent, TrayView};
 
 use super::tray_source::{Bitmap, IconKey, Subscription, TrayClick, TrayIcon, TraySnapshot};
+use super::wechat_badge::has_red_badge;
 
 /// The least time between two rebuilds of the snapshot.
 const GAP: Duration = Duration::from_millis(40);
@@ -62,6 +63,7 @@ const GAP: Duration = Duration::from_millis(40);
 pub(super) enum TrayNotificationKind {
     Balloon,
     WeChatFlash,
+    WeChatBadge,
 }
 
 /// A notification's identity only. Titles, tips and message text never leave the tray host through this feed.
@@ -610,7 +612,7 @@ impl Feed {
         let Some(port) = port else { return false };
         let event = match notification.kind {
             TrayNotificationKind::Balloon => HostEvent::BalloonClicked,
-            TrayNotificationKind::WeChatFlash => HostEvent::DoubleClick,
+            TrayNotificationKind::WeChatFlash | TrayNotificationKind::WeChatBadge => HostEvent::DoubleClick,
         };
         let (x, y) = rf_win::dock::panel::cursor().unwrap_or_default();
         let at = Point { x, y };
@@ -698,18 +700,25 @@ struct FlashBurst {
 }
 
 impl FlashBurst {
-    /// Require three observations, one per pump batch. An icon installed or redrawn once never triggers a banner.
-    fn observe(&mut self, now: Instant) -> bool {
+    /// A new badge is sufficient on its own. Other image changes need three observations in a single burst.
+    fn observe(&mut self, now: Instant, badge_appeared: bool) -> Option<TrayNotificationKind> {
         if self.previous[1].is_some_and(|last| now.saturating_duration_since(last) >= FLASH_QUIET) {
             *self = Self::default();
         }
         let enough = self.previous[0].is_some_and(|first| now.saturating_duration_since(first) <= FLASH_WINDOW);
         self.previous = [self.previous[1], Some(now)];
-        if enough && !self.announced {
-            self.announced = true;
-            return true;
+        if self.announced {
+            return None;
         }
-        false
+        let kind = if badge_appeared {
+            TrayNotificationKind::WeChatBadge
+        } else if enough {
+            TrayNotificationKind::WeChatFlash
+        } else {
+            return None;
+        };
+        self.announced = true;
+        Some(kind)
     }
 
     fn announced_by_balloon(&mut self, now: Instant) {
@@ -722,11 +731,19 @@ struct IconNotifications {
     owner: WinRef,
     balloon_seq: Option<u64>,
     flash: FlashBurst,
+    has_badge: Option<bool>,
 }
 
 impl IconNotifications {
     fn new(owner: WinRef) -> Self {
-        Self { owner, balloon_seq: None, flash: FlashBurst::default() }
+        Self { owner, balloon_seq: None, flash: FlashBurst::default(), has_badge: None }
+    }
+
+    fn observe_badge(&mut self, image: Option<&IconBitmap>) -> bool {
+        // Keep the previous badge state across temporary blank icons. The first readable bitmap is the baseline.
+        let Some(image) = image else { return false };
+        let has_badge = has_red_badge(image);
+        self.has_badge.replace(has_badge) == Some(false) && has_badge
     }
 }
 
@@ -735,23 +752,20 @@ struct NotificationTracker(HashMap<IconId, IconNotifications>);
 
 impl NotificationTracker {
     fn take(&mut self, snapshot: &Snapshot, hints: &NotificationHints, epoch: u32, now: Instant, owner_of: impl Fn(isize) -> Option<WinRef>) -> Vec<TrayNotification> {
-        if hints.balloons.is_empty() && hints.image_changes.is_empty() {
-            return Vec::new();
-        }
         // Preserve the deduplication state only for icons still in this host's bounded model.
         self.0.retain(|id, _| snapshot.icons.iter().any(|icon| icon.id == *id));
         let mut out = Vec::new();
         for icon in &snapshot.icons {
             // The host only stores balloons and emits their event for a nonempty NIF_INFO request.
             let balloon_seq = icon.balloon.as_ref().filter(|_| hints.balloons.contains(&icon.id)).map(|b| b.seq);
-            let wechat_image = hints.image_changes.contains(&icon.id)
-                && ["weixin.exe", "wechat.exe"].iter().any(|exe| icon.owner_exe.eq_ignore_ascii_case(exe));
-            if balloon_seq.is_none() && !wechat_image {
+            let wechat = ["weixin.exe", "wechat.exe"].iter().any(|exe| icon.owner_exe.eq_ignore_ascii_case(exe));
+            let wechat_image = wechat && hints.image_changes.contains(&icon.id);
+            let owner = WinRef { hwnd: icon.hwnd_handle(), pid: icon.owner_pid };
+            let wechat_baseline = wechat && self.0.get(&icon.id).is_none_or(|state| state.owner != owner || state.has_badge.is_none());
+            if balloon_seq.is_none() && !wechat_image && !wechat_baseline {
                 continue;
             }
-            log::debug!("dock banner: tray activity (balloon: {}, WeChat icon changed: {wechat_image})", balloon_seq.is_some());
             // Tray owners may be hidden. Check window and process identity, not visibility.
-            let owner = WinRef { hwnd: icon.hwnd_handle(), pid: icon.owner_pid };
             let Some(key) = compose_key(epoch, icon.id) else { continue };
             if owner.pid == 0 || owner_of(owner.hwnd) != Some(owner) {
                 continue;
@@ -760,14 +774,20 @@ impl NotificationTracker {
             if state.owner != owner {
                 *state = IconNotifications::new(owner);
             }
+            let badge_appeared = (wechat_image || wechat_baseline) && state.observe_badge(icon.image.as_deref());
+            if balloon_seq.is_some() || wechat_image {
+                log::debug!("dock banner: tray activity (balloon: {}, WeChat icon changed: {wechat_image}, badge appeared: {badge_appeared})", balloon_seq.is_some());
+            }
             let kind = if let Some(seq) = balloon_seq.filter(|&seq| state.balloon_seq != Some(seq)) {
                 state.balloon_seq = Some(seq);
                 state.flash.announced_by_balloon(now);
                 TrayNotificationKind::Balloon
-            } else if wechat_image && state.flash.observe(now) {
-                TrayNotificationKind::WeChatFlash
             } else {
-                continue;
+                if !wechat_image {
+                    continue;
+                }
+                let Some(kind) = state.flash.observe(now, badge_appeared) else { continue };
+                kind
             };
             out.push(TrayNotification { owner, owner_exe: icon.owner_exe.clone(), kind, received: now, key });
         }
@@ -1258,6 +1278,42 @@ mod tests {
             host.set_picture(wechat.as_ref(), &pic(1, 1, n, 0, 0, 255));
             assert_eq!(collect(4900 + u64::from(n - 6) * 300).len(), usize::from(n == 8));
         }
+    }
+
+    #[test]
+    fn a_single_new_red_wechat_badge_announces_after_an_unbadged_baseline() {
+        let host = FakeHost::new(false);
+        let wechat = spec(1, 1, 10, "Weixin.exe", "");
+        let clean = pic(16, 16, 83, 189, 51, 255);
+        let mut unread = clean.clone();
+        for (x, y) in [(12, 1), (13, 1), (12, 2), (13, 2)] {
+            let offset = 4 * (y * 16 + x);
+            unread.2[offset..offset + 4].copy_from_slice(&[75, 68, 235, 255]);
+        }
+        let mut tracker = NotificationTracker::default();
+        let mut fresh_tracker = NotificationTracker::default();
+        let now = Instant::now();
+        let owner_of = |hwnd| Some(WinRef { hwnd, pid: 10 });
+        let collect = |tracker: &mut NotificationTracker, ms| {
+            let hints = NotificationHints::from_events(host.events.try_iter());
+            tracker.take(&host.view.snapshot(), &hints, 1, now + Duration::from_millis(ms), owner_of)
+        };
+        host.add(&wechat);
+        host.set_picture(wechat.as_ref(), &clean);
+        assert!(collect(&mut tracker, 0).is_empty());
+
+        host.set_picture(wechat.as_ref(), &unread);
+        let notices = collect(&mut tracker, 100);
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].kind, TrayNotificationKind::WeChatBadge);
+        assert!(collect(&mut fresh_tracker, 100).is_empty(), "an existing badge is the baseline after Dock starts");
+
+        host.set_picture(wechat.as_ref(), &unread);
+        assert!(collect(&mut tracker, 3100).is_empty(), "the same badge cannot announce twice");
+        host.set_picture(wechat.as_ref(), &clean);
+        assert!(collect(&mut tracker, 3700).is_empty(), "clearing the badge is not a new message");
+        host.set_picture(wechat.as_ref(), &unread);
+        assert_eq!(collect(&mut tracker, 3800)[0].kind, TrayNotificationKind::WeChatBadge);
     }
 
     #[test]

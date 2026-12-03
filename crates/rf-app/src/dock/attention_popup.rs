@@ -42,6 +42,7 @@ enum Source {
     Flash,
     TrayBalloon,
     WeChatTrayFlash,
+    WeChatTrayBadge,
     Windows,
     Preview,
 }
@@ -53,6 +54,7 @@ impl Signal {
             Self::Tray(n) => match n.kind {
                 TrayNotificationKind::Balloon => Source::TrayBalloon,
                 TrayNotificationKind::WeChatFlash => Source::WeChatTrayFlash,
+                TrayNotificationKind::WeChatBadge => Source::WeChatTrayBadge,
             },
             Self::Windows(_) => Source::Windows,
             Self::Preview => Source::Preview,
@@ -300,7 +302,9 @@ fn resolve(signal: Signal, pin: Option<PinnedApp>) -> Option<Notice> {
         return None;
     }
     // An app can have a visible or minimized window and still ask for attention. Ignore an inferred flash only while the user is in it.
-    if source == Source::WeChatTrayFlash && WinRef::of(unsafe { GetForegroundWindow() }.0 as isize).is_some_and(|front| front.pid == owner.pid) {
+    if matches!(source, Source::WeChatTrayFlash | Source::WeChatTrayBadge)
+        && WinRef::of(unsafe { GetForegroundWindow() }.0 as isize).is_some_and(|front| front.pid == owner.pid)
+    {
         return None;
     }
     // A hidden window still identifies a real process. Its executable is enough for the name; don't inspect window/chat titles.

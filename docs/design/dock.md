@@ -1030,7 +1030,9 @@ setting switched on while the dock runs needs no special case.
 ### Notification banners
 
 The Dock can show a six-second banner when a background app flashes its taskbar button,
-sends a tray balloon, or flashes its WeChat tray icon. With Windows notification access,
+sends a tray balloon, or when WeChat flashes its tray icon or adds a red badge to it.
+An existing badge is the starting state. A badge that stays visible does not indicate
+another arrival by itself. With Windows notification access,
 the Dock also watches for new Windows notifications from pinned apps. These signals can
 arrive when an app is minimized or its window is hidden in the notification area.
 The banner slides down into the upper-right corner of the primary monitor. With animations
