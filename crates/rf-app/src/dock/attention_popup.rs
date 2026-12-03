@@ -1,8 +1,8 @@
-//! Clickable Dock banners for background windows, tray notices and Windows notifications from pinned apps.
+//! Clickable Dock banners for background windows, tray notices and Windows notifications.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use futures::{StreamExt, stream};
@@ -10,9 +10,11 @@ use futures::channel::{mpsc, oneshot};
 use gpui_kit::assets::IconName as L;
 use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::*;
+use rf_win::apps::App as AppEntry;
 use rf_win::dock::layout::{self, Rect};
-use rf_win::dock::{Launch, PinnedApp, attention, island, launch, model, panel as geo, spring, winops::WinRef};
+use rf_win::dock::{Launch, PinnedApp, attention, identity, island, launch, model, panel as geo, spring, startapps, winops::WinRef};
 use rf_win::sysstatus::Subscription;
+use rf_win::tasklist::Task as AppWindow;
 use rf_win::toasts::listener::{self, Arrival};
 use rf_win::switcher::activate::{self, Win32Ops};
 use windows::Win32::UI::Shell::{QUNS_ACCEPTS_NOTIFICATIONS, SHQueryUserNotificationState};
@@ -41,8 +43,8 @@ enum Signal {
 enum Source {
     Flash,
     TrayBalloon,
-    WeChatTrayFlash,
-    WeChatTrayBadge,
+    TrayFlash,
+    TrayBadge,
     Windows,
     Preview,
 }
@@ -53,8 +55,8 @@ impl Signal {
             Self::Flash(_) => Source::Flash,
             Self::Tray(n) => match n.kind {
                 TrayNotificationKind::Balloon => Source::TrayBalloon,
-                TrayNotificationKind::WeChatFlash => Source::WeChatTrayFlash,
-                TrayNotificationKind::WeChatBadge => Source::WeChatTrayBadge,
+                TrayNotificationKind::Flash => Source::TrayFlash,
+                TrayNotificationKind::Badge => Source::TrayBadge,
             },
             Self::Windows(_) => Source::Windows,
             Self::Preview => Source::Preview,
@@ -66,6 +68,7 @@ enum Target {
     Window(WinRef),
     Tray(TrayNotification),
     Pin(PinnedApp),
+    App { entry: AppEntry, program: Option<PathBuf> },
     Preview,
 }
 
@@ -119,20 +122,15 @@ pub(super) fn start(cx: &mut App) {
                 log::debug!("dock banner: {source:?} suppressed by a full-screen app");
                 continue;
             }
-            let pin = match &signal {
-                Signal::Windows(n) => {
-                    let Some(pin) = cx.update(|cx| pin_for_arrival(n, cx)) else {
-                        log::debug!("dock banner: Windows signal has no matching Dock pin");
-                        continue;
-                    };
-                    Some(pin)
-                }
-                _ => None,
+            let pins = if matches!(&signal, Signal::Windows(_)) {
+                cx.update(|cx| host::middle_island_on(MonId::HOME, cx).map(|island| island.read(cx).pins().to_vec()).unwrap_or_default())
+            } else {
+                Vec::new()
             };
             let resolved = if source == Source::Preview {
                 Some(Notice { target: Target::Preview, name: Some(t!("Bildirim önizlemesi").to_string()), key: String::new() })
             } else {
-                cx.background_executor().spawn(async move { resolve(signal, pin) }).await
+                cx.background_executor().spawn(async move { resolve(signal, &pins) }).await
             };
             let Some(notice) = resolved else {
                 log::debug!("dock banner: {source:?} has no eligible target");
@@ -238,44 +236,66 @@ fn flash_is_current(win: WinRef) -> bool {
     win.pid != std::process::id() && attention::wants(win.hwnd) && same_window(win)
 }
 
-fn wechat_name(name: &str) -> bool {
-    name == "微信" || ["wechat", "weixin", "wechat.exe", "weixin.exe"].iter().any(|n| name.eq_ignore_ascii_case(n))
+fn requires_exact_id(id: &str) -> bool {
+    model::looks_packaged(id) || model::is_web_app(id)
 }
 
-fn pin_matches_arrival(pin: &PinnedApp, arrival: &Arrival) -> bool {
-    let id = arrival.app_id.trim();
-    if !id.is_empty() && [pin.aumid.as_deref(), pin.exe.as_deref()].into_iter().flatten().any(|k| k.eq_ignore_ascii_case(id)) {
-        return true;
+fn pin_for_windows_app<'a>(pins: &'a [PinnedApp], id: &str, program: Option<&Path>) -> Option<&'a PinnedApp> {
+    if let Some(pin) = pins.iter().find(|pin| pin.aumid.as_deref() == Some(id)) {
+        return Some(pin);
     }
-    // Some classic WeChat builds register a notification name that differs from their executable and shortcut identity.
-    wechat_name(arrival.app.trim())
-        && pin.exe.as_deref().is_some_and(|p| p.rsplit(['\\', '/']).next().is_some_and(wechat_name))
-}
-
-fn pin_for_arrival(arrival: &Arrival, cx: &App) -> Option<PinnedApp> {
-    host::middle_island_on(MonId::HOME, cx)?.read(cx).pins().iter().find(|pin| pin_matches_arrival(pin, arrival)).cloned()
+    if requires_exact_id(id) {
+        return None;
+    }
+    let program = program.map(|path| path.to_string_lossy().to_lowercase());
+    let mut candidates = pins.iter().filter(|pin| {
+        pin.aumid.as_deref().is_none_or(|pin_id| !requires_exact_id(pin_id))
+            && pin.exe.as_deref().is_some_and(|exe| exe == id || Some(exe) == program.as_deref())
+    });
+    let pin = candidates.next()?;
+    candidates.next().is_none().then_some(pin)
 }
 
 fn visible_pin(pin: &PinnedApp) -> Option<WinRef> {
-    rf_win::dock::identity::running_groups()
+    let groups = identity::running_groups();
+    if let Some(id) = pin.aumid.as_deref() {
+        let exact = groups.iter().filter(|(key, _)| key == id).find_map(|(_, tasks)| visible_window(tasks));
+        if exact.is_some() || requires_exact_id(id) {
+            return exact;
+        }
+    }
+    groups
         .into_iter()
         .filter(|(key, tasks)| model::pin_matches(pin, key, tasks))
-        .flat_map(|(_, tasks)| tasks)
-        .map(|t| WinRef { hwnd: t.hwnd, pid: t.pid })
-        .find(WinRef::is_still)
+        .find_map(|(_, tasks)| visible_window(&tasks))
+}
+
+fn visible_windows_app(entry: &AppEntry, program: Option<&Path>) -> Option<WinRef> {
+    let id = entry.id.to_lowercase();
+    let groups = identity::running_groups();
+    let exact = groups.iter().filter(|(key, _)| key == &id).find_map(|(_, tasks)| visible_window(tasks));
+    exact.or_else(|| {
+        let path = program.filter(|_| !requires_exact_id(&id))?.to_string_lossy().to_lowercase();
+        let same_program = |exe: &Path| exe.to_string_lossy().to_lowercase() == path;
+        groups.iter()
+            .filter(|(key, tasks)| {
+                !requires_exact_id(key)
+                    && tasks.iter().any(|task| task.exe.as_deref().is_some_and(same_program) || task.relaunch.as_ref().is_some_and(|r| same_program(&r.program)))
+            })
+            .find_map(|(_, tasks)| visible_window(tasks))
+    })
+}
+
+fn visible_window(tasks: &[AppWindow]) -> Option<WinRef> {
+    tasks.iter().map(|t| WinRef { hwnd: t.hwnd, pid: t.pid }).find(WinRef::is_still)
 }
 
 fn visible_owner(pid: u32) -> Option<WinRef> {
     rf_win::tasklist::tasks().into_iter().filter(|t| t.pid == pid).map(|t| WinRef { hwnd: t.hwnd, pid }).find(WinRef::is_still)
 }
 
-fn notice_key(name: Option<&str>, program: Option<&Path>, fallback: impl FnOnce() -> String) -> String {
-    let exe = program.and_then(Path::file_name).and_then(|e| e.to_str());
-    if name.is_some_and(wechat_name) || exe.is_some_and(wechat_name) {
-        "wechat".into()
-    } else {
-        name.filter(|n| !n.is_empty()).map(str::to_lowercase).unwrap_or_else(fallback)
-    }
+fn notice_key(program: Option<&Path>, fallback: impl FnOnce() -> String) -> String {
+    program.map(|path| path.to_string_lossy().to_lowercase()).unwrap_or_else(fallback)
 }
 
 fn duplicate(recent: &mut HashMap<String, (Source, Instant)>, key: &str, source: Source, received: Instant) -> bool {
@@ -285,38 +305,55 @@ fn duplicate(recent: &mut HashMap<String, (Source, Instant)>, key: &str, source:
     })
 }
 
-fn resolve(signal: Signal, pin: Option<PinnedApp>) -> Option<Notice> {
+fn resolve_windows(arrival: Arrival, pins: &[PinnedApp]) -> Option<Notice> {
+    let id = arrival.app_id.trim().to_string();
+    if id.is_empty() {
+        return None;
+    }
+    let entry = AppEntry { id, name: arrival.app };
+    let id = entry.id.to_lowercase();
+    let pin = pin_for_windows_app(pins, &id, None);
+    let program = if requires_exact_id(&id) {
+        None
+    } else if let Some(pin) = pin {
+        pin.exe.as_deref().map(PathBuf::from)
+    } else {
+        startapps::location(&entry).filter(|path| path.is_absolute() && path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe")))
+    };
+    let key = notice_key(program.as_deref(), || id.clone());
+    if let Some(pin) = pin.or_else(|| pin_for_windows_app(pins, &id, program.as_deref())) {
+        return Some(Notice { target: Target::Pin(pin.clone()), name: Some(pin.name.clone()), key });
+    }
+    let name = (!entry.name.trim().is_empty()).then(|| entry.name.clone());
+    Some(Notice { target: Target::App { entry, program }, name, key })
+}
+
+fn resolve(signal: Signal, pins: &[PinnedApp]) -> Option<Notice> {
     let source = signal.source();
     let (owner, target) = match signal {
         Signal::Flash(win) if flash_is_current(win) => (win, Target::Window(win)),
         Signal::Tray(tray) => (tray.owner, Target::Tray(tray)),
-        Signal::Windows(arrival) => {
-            let pin = pin?;
-            let key = notice_key(Some(arrival.app.trim()), pin.exe.as_deref().map(Path::new), || arrival.app_id.to_lowercase());
-            let name = Some(pin.name.clone());
-            return Some(Notice { target: Target::Pin(pin), name, key });
-        }
+        Signal::Windows(arrival) => return resolve_windows(arrival, pins),
         Signal::Flash(_) | Signal::Preview => return None,
     };
     if owner.pid == std::process::id() || !same_window(owner) {
         return None;
     }
-    // An app can have a visible or minimized window and still ask for attention. Ignore an inferred flash only while the user is in it.
-    if matches!(source, Source::WeChatTrayFlash | Source::WeChatTrayBadge)
+    // An app can have a visible or minimized window and still ask for attention. Drop inferred tray activity while the user is in it.
+    if matches!(source, Source::TrayFlash | Source::TrayBadge)
         && WinRef::of(unsafe { GetForegroundWindow() }.0 as isize).is_some_and(|front| front.pid == owner.pid)
     {
         return None;
     }
     // A hidden window still identifies a real process. Its executable is enough for the name; don't inspect window/chat titles.
     let path = rf_win::tasklist::process_exe_path(owner.pid);
-    let name = path.as_deref().and_then(|exe| {
-        rf_win::pe::info(exe).and_then(|i| i.product.or(i.description)).or_else(|| exe.file_stem().map(|s| s.to_string_lossy().into_owned()))
-    });
     let tray_exe = match &target {
-        Target::Tray(tray) => Some(Path::new(&tray.owner_exe)),
+        Target::Tray(tray) if !tray.owner_exe.is_empty() => Some(Path::new(&tray.owner_exe)),
         _ => None,
     };
-    let key = notice_key(name.as_deref(), path.as_deref().or(tray_exe), || format!("pid:{}", owner.pid));
+    let name = path.as_deref().and_then(|exe| rf_win::pe::info(exe).and_then(|i| i.product.or(i.description)))
+        .or_else(|| path.as_deref().or(tray_exe).and_then(Path::file_stem).map(|stem| stem.to_string_lossy().into_owned()));
+    let key = identity::process_aumid(owner.pid).map(|id| id.to_lowercase()).unwrap_or_else(|| notice_key(path.as_deref(), || format!("pid:{}", owner.pid)));
     Some(Notice { target, name, key })
 }
 
@@ -402,6 +439,14 @@ impl Banner {
                             Ok(())
                         } else {
                             launch::start(&pin.launch)
+                        }
+                    }
+                    Target::App { entry, program } => {
+                        if let Some(win) = visible_windows_app(&entry, program.as_deref()) {
+                            activate::activate(&mut Win32Ops, win.hwnd);
+                            Ok(())
+                        } else {
+                            startapps::launch(&entry)
                         }
                     }
                     Target::Preview => Ok(()),
@@ -496,7 +541,7 @@ impl Render for Banner {
 
 #[cfg(test)]
 mod tests {
-    use super::{Arrival, Duration, Instant, Launch, Path, PinnedApp, Rect, SLIDE_FOR, Source, duplicate, notice_key, pin_matches_arrival, placement, slide_offset};
+    use super::{Arrival, Duration, Instant, Launch, Path, PinnedApp, Rect, SLIDE_FOR, Source, Target, duplicate, notice_key, pin_for_windows_app, placement, resolve_windows, slide_offset};
     use rf_win::dock::IconSource;
 
     #[test]
@@ -518,27 +563,39 @@ mod tests {
 
     #[test]
     fn a_notification_matches_the_pinned_application_by_identity() {
-        let path = Path::new(r"C:\Apps\Weixin.exe");
+        let path = Path::new(r"C:\Apps\Messenger.exe");
         let pin = PinnedApp {
-            name: "微信".into(),
-            aumid: Some("Tencent.Weixin".into()),
-            exe: Some(path.to_string_lossy().into_owned()),
+            name: "Messenger".into(),
+            aumid: Some("vendor.messenger".into()),
+            exe: Some(path.to_string_lossy().to_lowercase()),
             launch: Launch::Exe { path: path.into(), args: String::new() },
             icon: IconSource::File(path.into()),
         };
-        assert!(pin_matches_arrival(&pin, &Arrival { app_id: "tencent.weixin".into(), app: String::new() }));
-        assert!(pin_matches_arrival(&pin, &Arrival { app_id: "another-wechat-id".into(), app: "微信".into() }));
-        assert!(!pin_matches_arrival(&pin, &Arrival { app_id: "PhoneLink".into(), app: "Phone Link".into() }));
-        assert_eq!(notice_key(Some("微信"), Some(path), String::new), notice_key(Some("WeChat"), None, String::new));
+        let pins = std::slice::from_ref(&pin);
+        let notice = resolve_windows(Arrival { app_id: "Vendor.Messenger".into(), app: "New name".into() }, pins).unwrap();
+        assert!(matches!(notice.target, Target::Pin(_)));
+        assert_eq!(notice.key, notice_key(Some(path), String::new));
+        assert_eq!(pin_for_windows_app(pins, "another-desktop-id", Some(path)), Some(&pin));
+        assert!(pin_for_windows_app(pins, "vendor.suite_123!OtherApp", Some(path)).is_none());
+        assert!(pin_for_windows_app(pins, "chrome._crx_other", Some(path)).is_none());
+        assert!(pin_for_windows_app(&[pin.clone(), pin], "another-desktop-id", Some(path)).is_none());
+    }
+
+    #[test]
+    fn an_unpinned_windows_app_keeps_its_own_activation_identity() {
+        let notice = resolve_windows(Arrival { app_id: "Vendor.Suite_123!App".into(), app: "Vendor Suite".into() }, &[]).unwrap();
+        assert!(matches!(notice.target, Target::App { entry, program: None } if entry.id == "Vendor.Suite_123!App"));
+        assert_eq!(notice.name.as_deref(), Some("Vendor Suite"));
+        assert_eq!(notice.key, "vendor.suite_123!app");
     }
 
     #[test]
     fn close_cross_source_duplicates_are_filtered_but_distinct_arrivals_stay() {
         let now = Instant::now();
-        let mut recent = [("wechat".into(), (Source::WeChatTrayFlash, now))].into();
-        assert!(duplicate(&mut recent, "wechat", Source::Windows, now + Duration::from_secs(1)));
-        assert!(!duplicate(&mut recent, "wechat", Source::WeChatTrayFlash, now + Duration::from_secs(1)));
+        let mut recent = [("chat".into(), (Source::TrayFlash, now))].into();
+        assert!(duplicate(&mut recent, "chat", Source::Windows, now + Duration::from_secs(1)));
+        assert!(!duplicate(&mut recent, "chat", Source::TrayFlash, now + Duration::from_secs(1)));
         assert!(!duplicate(&mut recent, "mail", Source::Windows, now + Duration::from_secs(1)));
-        assert!(!duplicate(&mut recent, "wechat", Source::Windows, now + Duration::from_secs(5)));
+        assert!(!duplicate(&mut recent, "chat", Source::Windows, now + Duration::from_secs(5)));
     }
 }
