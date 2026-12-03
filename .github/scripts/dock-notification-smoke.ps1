@@ -2,14 +2,17 @@ param(
     [string]$Exe = 'target/release/rustyfiles.exe',
     [string]$OutputDir = 'dock-notification-smoke',
     [switch]$RequireInteractive,
-    [switch]$RequireFlash
+    [switch]$RequireFlash,
+    [switch]$ObserveSuppressedSignals,
+    [switch]$ExerciseWeChatBadge,
+    [switch]$RequireWeChatBadge
 )
 
 $ErrorActionPreference = 'Stop'
 $Exe = (Resolve-Path -LiteralPath $Exe).Path
 $OutputDir = (New-Item -ItemType Directory -Path $OutputDir -Force).FullName
 
-Add-Type -TypeDefinition @'
+$nativeSource = @'
 using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
@@ -139,7 +142,7 @@ public static class DockSmokeNative {
         var data = new NotifyIconData {
             Size = (uint)Marshal.SizeOf<NotifyIconData>(), Window = window, Id = 1,
             Tip = "RustyFiles smoke test", Info = "Synthetic notification from a Windows CI fixture.",
-            Title = "RustyFiles smoke test", InfoFlags = 1
+            Title = "RustyFiles smoke test", InfoFlags = 0x81 // NIIF_INFO | NIIF_RESPECT_QUIET_TIME
         };
         if (message == 0) {
             data.Flags = 0x7; // NIF_MESSAGE | NIF_ICON | NIF_TIP
@@ -148,6 +151,15 @@ public static class DockSmokeNative {
         } else if (message == 1) {
             data.Flags = 0x10; // NIF_INFO
         }
+        return Shell_NotifyIconW(message, ref data);
+    }
+
+    public static bool TrayBitmap(IntPtr window, uint message, IntPtr icon) {
+        var data = new NotifyIconData {
+            Size = (uint)Marshal.SizeOf<NotifyIconData>(), Window = window, Id = 1, Icon = icon,
+            Flags = message == 0 ? 7u : message == 1 ? 2u : 0u, Callback = 0x802A, Tip = "Tray badge smoke fixture",
+            Info = "", Title = ""
+        };
         return Shell_NotifyIconW(message, ref data);
     }
 
@@ -164,6 +176,58 @@ public static class DockSmokeNative {
         while (PeekMessageW(out msg, IntPtr.Zero, 0, 0, 1)) {
             TranslateMessage(ref msg);
             DispatchMessageW(ref msg);
+        }
+    }
+}
+'@
+Add-Type -TypeDefinition $nativeSource
+
+$badgeFixtureSource = @'
+
+public static class WeChatBadgeSmokeFixture {
+    [DllImport("user32.dll")] static extern bool DestroyIcon(IntPtr icon);
+
+    static IntPtr MakeIcon(bool red) {
+        using (var bmp = new System.Drawing.Bitmap(32, 32, System.Drawing.Imaging.PixelFormat.Format32bppArgb)) {
+            using (var graphics = System.Drawing.Graphics.FromImage(bmp)) {
+                graphics.Clear(System.Drawing.Color.FromArgb(255, 24, 162, 70));
+                if (red) {
+                    using (var brush = new System.Drawing.SolidBrush(System.Drawing.Color.FromArgb(255, 240, 22, 28))) {
+                        graphics.FillEllipse(brush, 21, 21, 9, 9);
+                    }
+                }
+            }
+            return bmp.GetHicon();
+        }
+    }
+
+    static void Reply(string line) {
+        Console.Out.WriteLine(line);
+        Console.Out.Flush();
+    }
+
+    public static int Main() {
+        IntPtr owner = DockSmokeNative.MakeTrayFixture(DockSmokeNative.PrimaryWorkArea(), false);
+        if (owner == IntPtr.Zero) { Reply("fixture-unavailable"); return 1; }
+        IntPtr clean = IntPtr.Zero, badge = IntPtr.Zero;
+        try {
+            clean = MakeIcon(false);
+            badge = MakeIcon(true);
+            if (!DockSmokeNative.TrayBitmap(owner, 0, clean)) { Reply("shell-declined-add"); return 1; }
+            Reply("ready");
+            string command;
+            while ((command = Console.ReadLine()) != null && command != "quit") {
+                DockSmokeNative.PumpMessages();
+                if (command == "red" || command == "clean") {
+                    Reply(DockSmokeNative.TrayBitmap(owner, 1, command == "red" ? badge : clean) ? "ok" : "shell-declined-modify");
+                }
+            }
+            return 0;
+        } finally {
+            DockSmokeNative.TrayBitmap(owner, 2, IntPtr.Zero);
+            if (clean != IntPtr.Zero) DestroyIcon(clean);
+            if (badge != IntPtr.Zero) DestroyIcon(badge);
+            DockSmokeNative.DestroyWindow(owner);
         }
     }
 }
@@ -231,6 +295,32 @@ function Get-BannerLogCount([string]$Event, [string]$Source) {
     [regex]::Matches([string]$text, $pattern).Count
 }
 
+function Get-BannerSuppressionStates([string]$Source) {
+    if (-not (Test-Path -LiteralPath $log)) { return }
+    $text = Get-Content -LiteralPath $log -Raw
+    $pattern = '(?m)dock banner: Windows suppressed ' + [regex]::Escape($Source) + ' \(state (\d+)\)\s*$'
+    foreach ($entry in [regex]::Matches([string]$text, $pattern)) { [int]$entry.Groups[1].Value }
+}
+
+function Observe-SuppressedSignal([string]$Source, [int]$ReceivedBefore, [int]$SuppressedBefore, [int]$ShownBefore) {
+    $evidence = Wait-For 8 {
+        if ((Get-BannerLogCount 'shown' $Source) -gt $ShownBefore -or (Find-Banner $dock.Id $usualWindows $work)) {
+            throw "The Dock showed a $Source banner during the suppression check."
+        }
+        $received = (Get-BannerLogCount 'received' $Source) - $ReceivedBefore
+        $states = @(Get-BannerSuppressionStates $Source)
+        if ($received -gt 0 -and $states.Count -gt $SuppressedBefore) {
+            [ordered]@{ status = 'received-and-suppressed'; received = $received; windowsState = $states[-1] }
+        }
+    }
+    if ($evidence) { return $evidence }
+    $received = (Get-BannerLogCount 'received' $Source) - $ReceivedBefore
+    if ($received -gt 0) {
+        return [ordered]@{ status = 'received-without-windows-suppression-evidence'; received = $received; windowsState = $null }
+    }
+    [ordered]@{ status = 'signal-not-observed'; received = 0; windowsState = $null }
+}
+
 function Wait-ForBanner([string]$Source, [int]$ShownBefore) {
     Wait-For 8 {
         $banner = Find-Banner $dock.Id $usualWindows $work
@@ -247,9 +337,10 @@ function Wait-ForBannerClose($Banner) {
 
 function Invoke-TrayBalloon([bool]$Visible) {
     $source = 'TrayBalloon'
-    $outcome = [ordered]@{ status = 'not-started'; ownerVisible = $Visible; banner = $null }
+    $outcome = [ordered]@{ status = 'not-started'; ownerVisible = $Visible; banner = $null; suppression = $null }
     $state = [DockSmokeNative]::NotificationState()
-    if ($state -ne 5) {
+    $observeSuppression = $ObserveSuppressedSignals -and $state -ne 5
+    if ($state -ne 5 -and -not $observeSuppression) {
         $outcome.status = "suppressed-by-windows-state-$state"
         return $outcome
     }
@@ -267,8 +358,14 @@ function Invoke-TrayBalloon([bool]$Visible) {
         [DockSmokeNative]::PumpMessages()
         $shownBefore = Get-BannerLogCount 'shown' $source
         $receivedBefore = Get-BannerLogCount 'received' $source
+        $suppressedBefore = @(Get-BannerSuppressionStates $source).Count
         if (-not [DockSmokeNative]::TrayIcon($owner, 1)) {
             $outcome.status = 'shell-declined-balloon'
+            return $outcome
+        }
+        if ($observeSuppression) {
+            $outcome.suppression = Observe-SuppressedSignal $source $receivedBefore $suppressedBefore $shownBefore
+            $outcome.status = $outcome.suppression.status
             return $outcome
         }
         $outcome.banner = Wait-ForBanner $source $shownBefore
@@ -288,6 +385,115 @@ function Invoke-TrayBalloon([bool]$Visible) {
     }
 }
 
+function Read-BadgeFixture([Diagnostics.Process]$Process) {
+    $line = $Process.StandardOutput.ReadLineAsync()
+    if (-not $line.Wait(8000)) { throw 'The WeChat.exe tray fixture did not answer.' }
+    return $line.GetAwaiter().GetResult()
+}
+
+function Set-BadgeFixtureFrame([Diagnostics.Process]$Process, [string]$Frame) {
+    $Process.StandardInput.WriteLine($Frame)
+    $Process.StandardInput.Flush()
+    Read-BadgeFixture $Process
+}
+
+function Invoke-WeChatBadge {
+    $source = 'WeChatTrayBadge'
+    $outcome = [ordered]@{ status = 'not-started'; badge = $null; suppression = $null; sameFrameQuiet = $false; clearingQuiet = $false }
+    $state = [DockSmokeNative]::NotificationState()
+    $observeSuppression = $ObserveSuppressedSignals -and $state -ne 5
+    if ($state -ne 5 -and -not $observeSuppression) {
+        $outcome.status = "suppressed-by-windows-state-$state"
+        return $outcome
+    }
+    $csc = Join-Path $env:WINDIR 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
+    if (-not (Test-Path -LiteralPath $csc)) {
+        $outcome.status = 'framework-csc-unavailable'
+        return $outcome
+    }
+
+    $fixtureDir = (New-Item -ItemType Directory -Path (Join-Path $config 'badge-fixture')).FullName
+    $fixtureSource = Join-Path $fixtureDir 'tray-badge.cs'
+    $fixtureExe = Join-Path $fixtureDir 'WeChat.exe'
+    $process = $null
+    try {
+        ($nativeSource + $badgeFixtureSource) | Set-Content -LiteralPath $fixtureSource -Encoding utf8
+        & $csc /nologo /target:exe /platform:x64 /reference:System.Drawing.dll "/out:$fixtureExe" $fixtureSource | Out-Host
+        if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $fixtureExe)) {
+            $outcome.status = 'framework-csc-build-failed'
+            return $outcome
+        }
+        $beforeBaseline = Get-BannerLogCount 'received' $source
+        $start = [Diagnostics.ProcessStartInfo]::new($fixtureExe)
+        $start.UseShellExecute = $false
+        $start.CreateNoWindow = $true
+        $start.RedirectStandardInput = $true
+        $start.RedirectStandardOutput = $true
+        $process = [Diagnostics.Process]::Start($start)
+        $ready = Read-BadgeFixture $process
+        if ($ready -ne 'ready') {
+            $outcome.status = if ($ready) { $ready } else { 'fixture-exited-before-add' }
+            return $outcome
+        }
+        Start-Sleep -Milliseconds 800
+        if ((Get-BannerLogCount 'received' $source) -gt $beforeBaseline) { throw 'A clean initial tray icon emitted an unread-badge signal.' }
+
+        $receivedBefore = Get-BannerLogCount 'received' $source
+        $suppressedBefore = @(Get-BannerSuppressionStates $source).Count
+        $shownBefore = Get-BannerLogCount 'shown' $source
+        $modify = Set-BadgeFixtureFrame $process 'red'
+        if ($modify -ne 'ok') {
+            $outcome.status = if ($modify) { $modify } else { 'fixture-exited-on-badge' }
+            return $outcome
+        }
+        if ($observeSuppression) {
+            $outcome.suppression = Observe-SuppressedSignal $source $receivedBefore $suppressedBefore $shownBefore
+            $outcome.status = $outcome.suppression.status
+        } else {
+            $outcome.badge = Wait-ForBanner $source $shownBefore
+            $outcome.status = if ($outcome.badge) { 'passed' } else { 'banner-not-observed' }
+            if ($outcome.badge) { Wait-ForBannerClose $outcome.badge }
+        }
+        $edgeCount = Get-BannerLogCount 'received' $source
+        if ($edgeCount -ne $receivedBefore + 1) {
+            if ($edgeCount -gt $receivedBefore + 1) { throw 'The first red badge emitted more than one unread-badge signal.' }
+            return $outcome
+        }
+
+        foreach ($frame in @('red', 'clean')) {
+            if ((Set-BadgeFixtureFrame $process $frame) -ne 'ok') {
+                $outcome.status = "shell-declined-verification-$frame"
+                return $outcome
+            }
+            Start-Sleep -Milliseconds 800
+            if ((Get-BannerLogCount 'received' $source) -ne $edgeCount) {
+                throw "The '$frame' verification frame emitted another unread-badge signal."
+            }
+            if ($frame -eq 'red') {
+                $outcome.sameFrameQuiet = $true
+            } else {
+                $outcome.clearingQuiet = $true
+            }
+        }
+        return $outcome
+    } finally {
+        if ($process) {
+            if (-not $process.HasExited) {
+                try {
+                    $process.StandardInput.WriteLine('quit')
+                    $process.StandardInput.Flush()
+                } catch { Write-Warning "Could not stop the badge fixture through stdin: $_" }
+                if (-not $process.WaitForExit(3000)) {
+                    $process.Kill()
+                    [void]$process.WaitForExit(1000)
+                }
+            }
+            $process.Dispose()
+        }
+        Remove-Item -LiteralPath $fixtureDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
 $session = (Get-Process -Id $PID).SessionId
 $desktop = [DockSmokeNative]::InputDesktopName()
 $work = [DockSmokeNative]::PrimaryWorkArea()
@@ -298,11 +504,14 @@ $report = [ordered]@{
     inputDesktop = $desktop
     workArea = @{ left = $work.Left; top = $work.Top; right = $work.Right; bottom = $work.Bottom }
     notificationState = [DockSmokeNative]::NotificationState()
+    observeSuppressedSignals = [bool]$ObserveSuppressedSignals
     preview = $null
     flashStatus = 'pending'
     flash = $null
+    flashSuppression = $null
     trayHidden = $null
     trayVisible = $null
+    weChatBadge = $null
 }
 $dock = $null
 $pipe = $null
@@ -317,7 +526,7 @@ try {
     if ($session -eq 0 -or -not $report.interactive -or $desktop -ne 'Default' -or $work.Width -lt 400 -or $work.Height -lt 200) {
         $report.status = 'skipped-no-interactive-desktop'
         $message = "Dock GUI smoke needs an unlocked interactive desktop. Session=$session, desktop='$desktop', work area=$($work.Width)x$($work.Height)."
-        if ($RequireInteractive -or $RequireFlash) { throw $message }
+        if ($RequireInteractive -or $RequireFlash -or $RequireWeChatBadge) { throw $message }
         Write-Warning $message
         return
     }
@@ -340,7 +549,7 @@ shell_tray_host = true
     $env:RUSTYFILES_DOCK_TEST = '1'
     $env:RUSTYFILES_TOASTS_FAKE = 'empty'
     $env:RUSTYFILES_TRAY_NO_START_BROADCAST = '1'
-    $env:RUST_LOG = 'info,rf_win::dock::attention=debug,rf_app::dock::attention_popup=debug'
+    $env:RUST_LOG = 'info,rf_win::dock::attention=debug,rf_app::dock::attention_popup=debug,rf_app::dock::tray_feed=debug'
 
     $oldPipes = @(Get-DockPipes)
     $dock = Start-Process -FilePath $Exe -ArgumentList '--dock' -PassThru
@@ -367,13 +576,21 @@ shell_tray_host = true
     Wait-ForBannerClose $report.preview
 
     $report.notificationState = [DockSmokeNative]::NotificationState()
-    if ($report.notificationState -eq 5) {
+    $observeFlashSuppression = $ObserveSuppressedSignals -and $report.notificationState -ne 5
+    if ($report.notificationState -eq 5 -or $observeFlashSuppression) {
         $fixture = [DockSmokeNative]::MakeBackgroundFixture($work)
         [DockSmokeNative]::PumpMessages()
         $shownBefore = Get-BannerLogCount 'shown' 'Flash'
+        $receivedBefore = Get-BannerLogCount 'received' 'Flash'
+        $suppressedBefore = @(Get-BannerSuppressionStates 'Flash').Count
         if ([DockSmokeNative]::FlashBackgroundFixture($fixture)) {
-            $report.flash = Wait-ForBanner 'Flash' $shownBefore
-            $report.flashStatus = if ($report.flash) { 'passed' } else { 'banner-not-observed' }
+            if ($observeFlashSuppression) {
+                $report.flashSuppression = Observe-SuppressedSignal 'Flash' $receivedBefore $suppressedBefore $shownBefore
+                $report.flashStatus = $report.flashSuppression.status
+            } else {
+                $report.flash = Wait-ForBanner 'Flash' $shownBefore
+                $report.flashStatus = if ($report.flash) { 'passed' } else { 'banner-not-observed' }
+            }
         } else {
             $report.flashStatus = 'fixture-unavailable'
         }
@@ -383,8 +600,10 @@ shell_tray_host = true
     if ($report.flash) {
         Write-Host 'A real background-window FlashWindowEx signal displayed a Dock banner.'
         Wait-ForBannerClose $report.flash
+    } elseif ($report.flashStatus -eq 'received-and-suppressed') {
+        Write-Host "The Dock received FlashWindowEx and respected Windows notification state $($report.flashSuppression.windowsState)."
     } else {
-        $message = "No FlashWindowEx banner observed. Notification state=$($report.notificationState), fixture HWND=$($fixture.ToInt64())."
+        $message = "FlashWindowEx result: $($report.flashStatus). Notification state=$($report.notificationState), fixture HWND=$($fixture.ToInt64())."
         if ($RequireFlash) { throw $message }
         Write-Warning $message
     }
@@ -396,6 +615,14 @@ shell_tray_host = true
     $report.trayHidden = Invoke-TrayBalloon $false
     $report.trayVisible = Invoke-TrayBalloon $true
     Write-Host "TrayBalloon smoke status (hidden, visible): $($report.trayHidden.status), $($report.trayVisible.status)."
+    if ($ExerciseWeChatBadge -or $RequireWeChatBadge) {
+        $report.weChatBadge = Invoke-WeChatBadge
+        $badgeStatus = $report.weChatBadge.status
+        Write-Host "WeChat tray badge smoke status: $badgeStatus; repeat quiet=$($report.weChatBadge.sameFrameQuiet), clear quiet=$($report.weChatBadge.clearingQuiet)."
+        if ($RequireWeChatBadge -and $badgeStatus -notin @('passed', 'received-and-suppressed')) {
+            throw "The required WeChat tray badge signal was not confirmed: $badgeStatus."
+        }
+    }
     $report.status = 'passed'
 } catch {
     $report.status = 'failed'
