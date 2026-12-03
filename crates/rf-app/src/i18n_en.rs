@@ -1966,6 +1966,8 @@ pub const EN: &[(&str, &str)] = &[
     ("Bildirim yok", "No notifications"),
     ("Uygulama bildirim gönderdi", "App needs your attention"),
     ("Uygulamayı açmak için tıklayın", "Click to open the app"),
+    ("Bildirim önizlemesi", "Preview notification"),
+    ("Dock ayarlarını açmak için tıklayın", "Click to open Dock settings"),
     ("Tümünü temizle", "Clear all"),
     ("şimdi", "now"),
     ("dün", "yesterday"),

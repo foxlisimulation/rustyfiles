@@ -9,7 +9,7 @@
 //!   island's own symbols are shown (ticks), the "Show desktop" strip and the tray's two layouts (ticks), and the dock's settings;
 //! * one of the island's own symbols: the Windows Settings page it belongs to and "hide this symbol" (the volume symbol keeps its own
 //!   right click, the list of output devices, and has no menu);
-//! * the clock: the date and time settings; the bell: the notification settings.
+//! * the clock: the date and time settings; the bell: a notification preview and the notification settings.
 //!
 //! A hidden symbol comes back from the empty glass's menu, so hiding one never needs a trip to the Settings window.
 //!
@@ -100,6 +100,7 @@ pub enum Row {
     Labels,
     /// How much the icons grow under the pointer: the one chosen is ticked.
     Magnify(DockMagnify),
+    PreviewNotification,
     DockSettings,
     /// rustyfiles ends: the main app, the dock, DirectLook (issue 410). Only while Explorer runs: without it the dock is the taskbar.
     Quit,
@@ -156,7 +157,7 @@ pub fn items(spot: Spot, right: bool, home: bool, offered: &[Status], tray: bool
             v.push(Item::Row(Row::Hide(s)));
         }
         Spot::Clock => v.push(Item::Row(Row::Page(Page::DateTime))),
-        Spot::Bell => v.push(Item::Row(Row::Page(Page::Notifications))),
+        Spot::Bell => v.extend([Row::PreviewNotification, Row::Page(Page::Notifications)].map(Item::Row)),
         Spot::Glass => {
             v.push(Item::Row(Row::TaskManager));
             v.push(Item::Row(Row::ShowDesktop));
@@ -546,6 +547,7 @@ impl MenuView {
             Row::LockIcons => crate::settings::update(cx, |st| st.dock_lock_icons = !st.dock_lock_icons),
             Row::Labels => crate::settings::update(cx, |st| st.dock_labels = !st.dock_labels),
             Row::Magnify(m) => crate::settings::update(cx, move |st| st.dock_magnify = m),
+            Row::PreviewNotification => super::attention_popup::preview(cx),
             Row::DockSettings => {
                 rf_win::look::win::allow_any_foreground();
                 super::actions::run_rustyfiles(vec!["--settings=dock".to_string()]);
@@ -627,6 +629,7 @@ fn label(row: Row) -> (Option<L>, String, Option<&'static str>) {
         Row::Magnify(DockMagnify::Off) => (None, t!("Kapalı").to_string(), None),
         Row::Magnify(DockMagnify::Subtle) => (None, t!("Hafif").to_string(), None),
         Row::Magnify(DockMagnify::Full) => (None, t!("Tam").to_string(), None),
+        Row::PreviewNotification => (Some(L::Bell), t!("Bildirim önizlemesi").to_string(), None),
         Row::DockSettings => (Some(L::Settings), t!("Dock ayarları").to_string(), None),
         Row::Page(Page::Language) => (Some(L::Languages), t!("Dil ve klavye ayarları").to_string(), None),
         Row::Page(Page::Network) => (Some(L::Network), t!("Ağ ve İnternet ayarları").to_string(), None),
@@ -741,7 +744,7 @@ mod tests {
         assert_eq!(rows(&m), [Row::Page(Page::Language), Row::Hide(Status::Language), Row::DockSettings]);
         assert_eq!(rows(&items(Spot::Status(Status::Eject), true, true, &[], true)), [Row::Hide(Status::Eject), Row::DockSettings], "safe removal has no page");
         assert_eq!(rows(&items(Spot::Clock, true, false, &[], false)), [Row::Page(Page::DateTime), Row::DockSettings]);
-        assert_eq!(rows(&items(Spot::Bell, true, false, &[], false)), [Row::Page(Page::Notifications), Row::DockSettings]);
+        assert_eq!(rows(&items(Spot::Bell, true, false, &[], false)), [Row::PreviewNotification, Row::Page(Page::Notifications), Row::DockSettings]);
     }
 
     #[test]

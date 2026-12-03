@@ -15195,5 +15195,29 @@
   "key": "Liste düzeninde de küçük resim göster",
   "tr": "Liste düzeninde de küçük resim göster",
   "en": "Show thumbnails in the List layout too"
+ },
+ {
+  "id": "f1560ac4",
+  "key": "Uygulama bildirim gönderdi",
+  "tr": "Uygulama bildirim gönderdi",
+  "en": "App needs your attention"
+ },
+ {
+  "id": "0afab4d5",
+  "key": "Uygulamayı açmak için tıklayın",
+  "tr": "Uygulamayı açmak için tıklayın",
+  "en": "Click to open the app"
+ },
+ {
+  "id": "33a1b15a",
+  "key": "Bildirim önizlemesi",
+  "tr": "Bildirim önizlemesi",
+  "en": "Preview notification"
+ },
+ {
+  "id": "8812a559",
+  "key": "Dock ayarlarını açmak için tıklayın",
+  "tr": "Dock ayarlarını açmak için tıklayın",
+  "en": "Click to open Dock settings"
  }
 ]

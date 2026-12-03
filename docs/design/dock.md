@@ -1029,16 +1029,19 @@ setting switched on while the dock runs needs no special case.
 
 ### Notification banners
 
-Windows draws its own notification banners and handles their clicks. The Dock can also
-show a six-second banner when a background window flashes. For apps whose last window is
-hidden in the notification area, the Dock can use a tray balloon or a burst of WeChat tray
-icon flashes. When Windows grants notification access, it also looks for new notifications
-from pinned apps without a visible window.
-It slides down into the upper-right corner of the primary monitor. With animations off,
-it appears there immediately.
-Click it to bring the app to the foreground, restore a minimized window, or reopen its
-launcher if the window is hidden. The banner uses the app name and leaves the focused window
-alone until clicked.
+The Dock can show a six-second banner when a background app flashes its taskbar button,
+sends a tray balloon, or flashes its WeChat tray icon. With Windows notification access,
+the Dock also watches for new Windows notifications from pinned apps. These signals can
+arrive when an app is minimized or its window is hidden in the notification area.
+The banner slides down into the upper-right corner of the primary monitor. With animations
+off, it appears there immediately. A click restores a window, invokes the app's tray
+callback, or launches the app. The banner contains the app name and keeps the current
+window focused until clicked.
+
+Choose **Preview notification** from the Dock bell's right-click menu to test the banner.
+Clicking it opens Dock settings. For troubleshooting, start the Dock with
+`RUST_LOG=warn,rf_app::dock::attention_popup=debug,rf_app::dock::tray_feed=debug,rf_win::toasts::listener=info`.
+Search `rustyfiles.log` for `dock banner` to see the signal and its display decision.
 
 ### The bell's panel (a click on the bell)
 

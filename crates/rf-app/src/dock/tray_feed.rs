@@ -749,6 +749,7 @@ impl NotificationTracker {
             if balloon_seq.is_none() && !wechat_image {
                 continue;
             }
+            log::debug!("dock banner: tray activity (balloon: {}, WeChat icon changed: {wechat_image})", balloon_seq.is_some());
             // Tray owners may be hidden. Check window and process identity, not visibility.
             let owner = WinRef { hwnd: icon.hwnd_handle(), pid: icon.owner_pid };
             let Some(key) = compose_key(epoch, icon.id) else { continue };

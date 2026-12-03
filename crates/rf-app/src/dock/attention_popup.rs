@@ -1,4 +1,4 @@
-//! Clickable Dock banners for background windows, tray notices and Windows notifications from idle pinned apps.
+//! Clickable Dock banners for background windows, tray notices and Windows notifications from pinned apps.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -16,9 +16,10 @@ use rf_win::sysstatus::Subscription;
 use rf_win::toasts::listener::{self, Arrival};
 use rf_win::switcher::activate::{self, Win32Ops};
 use windows::Win32::UI::Shell::{QUNS_ACCEPTS_NOTIFICATIONS, SHQueryUserNotificationState};
+use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
 use super::host::{self, MonId};
-use super::tray_feed::{self, TrayNotification};
+use super::tray_feed::{self, TrayNotification, TrayNotificationKind};
 use super::{look::Palette, panel_parts::Look, popup_win};
 use crate::t;
 
@@ -33,26 +34,43 @@ enum Signal {
     Flash(WinRef),
     Tray(TrayNotification),
     Windows(Arrival),
+    Preview,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Source {
     Flash,
-    Tray,
+    TrayBalloon,
+    WeChatTrayFlash,
     Windows,
+    Preview,
+}
+
+impl Signal {
+    fn source(&self) -> Source {
+        match self {
+            Self::Flash(_) => Source::Flash,
+            Self::Tray(n) => match n.kind {
+                TrayNotificationKind::Balloon => Source::TrayBalloon,
+                TrayNotificationKind::WeChatFlash => Source::WeChatTrayFlash,
+            },
+            Self::Windows(_) => Source::Windows,
+            Self::Preview => Source::Preview,
+        }
+    }
 }
 
 enum Target {
     Window(WinRef),
     Tray(TrayNotification),
     Pin(PinnedApp),
+    Preview,
 }
 
 struct Notice {
     target: Target,
     name: Option<String>,
     key: String,
-    source: Source,
 }
 
 #[derive(Clone, Copy)]
@@ -64,6 +82,7 @@ struct Popup {
 struct Host {
     _events: Task<()>,
     _windows_notices: Subscription,
+    previews: mpsc::Sender<(Signal, Instant)>,
     popup: Option<Popup>,
     dismiss: Option<oneshot::Sender<()>>,
 }
@@ -71,6 +90,7 @@ struct Host {
 impl Global for Host {}
 
 pub(super) fn start(cx: &mut App) {
+    log::info!("dock banner: listening for taskbar, tray and Windows signals");
     let flashes = super::task_feed::subscribe_attention().map(|f| (Signal::Flash(f.win), f.received));
     let tray = tray_feed::subscribe_notifications().map(|n| {
         let received = n.received;
@@ -81,42 +101,79 @@ pub(super) fn start(cx: &mut App) {
     let watch = listener::watch_arrivals(move |n| {
         let _ = tx.borrow_mut().try_send((Signal::Windows(n), Instant::now()));
     });
-    let mut events = stream::select(stream::select(flashes, tray), windows);
+    let (previews, preview_events) = mpsc::channel(1);
+    let mut events = stream::select(stream::select(flashes, tray), stream::select(windows, preview_events));
     let task = cx.spawn(async move |cx| {
         let mut recent = HashMap::new();
         // A banner keeps its target until it closes, even when a second app flashes while the user is clicking it.
         while let Some((signal, received)) = events.next().await {
-            if received.elapsed() > FRESH_FOR || cx.update(|cx| host::any_fullscreen(cx)) {
+            let source = signal.source();
+            log::debug!("dock banner: received {source:?}");
+            if received.elapsed() > FRESH_FOR {
+                log::debug!("dock banner: {source:?} expired in the queue");
+                continue;
+            }
+            if cx.update(|cx| host::any_fullscreen(cx)) {
+                log::debug!("dock banner: {source:?} suppressed by a full-screen app");
                 continue;
             }
             let pin = match &signal {
                 Signal::Windows(n) => {
-                    let Some(pin) = cx.update(|cx| pin_for_arrival(n, cx)) else { continue };
+                    let Some(pin) = cx.update(|cx| pin_for_arrival(n, cx)) else {
+                        log::debug!("dock banner: Windows signal has no matching Dock pin");
+                        continue;
+                    };
                     Some(pin)
                 }
                 _ => None,
             };
-            let Some(notice) = cx.background_executor().spawn(async move { resolve(signal, pin) }).await else { continue };
-            if received.elapsed() > FRESH_FOR || duplicate(&mut recent, &notice.key, notice.source, received) {
+            let resolved = if source == Source::Preview {
+                Some(Notice { target: Target::Preview, name: Some(t!("Bildirim önizlemesi").to_string()), key: String::new() })
+            } else {
+                cx.background_executor().spawn(async move { resolve(signal, pin) }).await
+            };
+            let Some(notice) = resolved else {
+                log::debug!("dock banner: {source:?} has no eligible target");
+                continue;
+            };
+            let preview = source == Source::Preview;
+            if received.elapsed() > FRESH_FOR || (!preview && duplicate(&mut recent, &notice.key, source, received)) {
+                log::debug!("dock banner: {source:?} expired or duplicates a banner");
                 continue;
             }
-            let source = notice.source;
+            if !preview && !accepting_notifications(source) {
+                continue;
+            }
             let key = notice.key.clone();
-            let Some((popup, rect, dismissed)) = cx.update(|cx| prepare(notice, cx)) else { continue };
+            let Some((popup, rect, dismissed)) = cx.update(|cx| prepare(notice, cx)) else {
+                log::warn!("dock banner: could not prepare {source:?} window");
+                continue;
+            };
             // Draw the new contents before uncovering the window, just as the tray tooltip does.
             let _ = popup.handle.update(cx, |_, window, _| window.refresh());
             cx.background_executor().timer(Duration::from_millis(17)).await;
-            let ready = cx.update(|cx| !host::any_fullscreen(cx) && cx.try_global::<Host>().is_some_and(|h| h.dismiss.is_some()));
-            let accepting_notifications = ready && unsafe { SHQueryUserNotificationState() }.is_ok_and(|state| state == QUNS_ACCEPTS_NOTIFICATIONS);
-            if accepting_notifications && geo::show_at(popup.hwnd, rect) {
-                recent.insert(key, (source, received));
-                let _ = popup.handle.update(cx, |view, _, cx| {
+            let ready = cx.update(|cx| {
+                !host::any_fullscreen(cx)
+                    && cx.try_global::<Host>().is_some_and(|h| h.dismiss.is_some())
+                    && popup.handle.update(cx, |view, _, _| !matches!(view.target, Some(Target::Window(win)) if !flash_is_current(win))).unwrap_or(false)
+            });
+            if ready && geo::show_at(popup.hwnd, rect) {
+                log::info!("dock banner: shown {source:?}");
+                if !preview {
+                    recent.insert(key, (source, received));
+                }
+                let _ = popup.handle.update(cx, |view, window, cx| {
                     view.shown_at = Some(Instant::now());
+                    window.refresh();
                     cx.notify();
                 });
                 let timeout = cx.background_executor().timer(VISIBLE_FOR);
                 let _ = futures::future::select(dismissed, std::pin::pin!(timeout)).await;
                 geo::hide(popup.hwnd);
+            } else if ready {
+                log::warn!("dock banner: Windows could not show the {source:?} window");
+            } else {
+                log::debug!("dock banner: {source:?} cancelled before display");
             }
             cx.update(|cx| {
                 cx.global_mut::<Host>().dismiss = None;
@@ -127,7 +184,28 @@ pub(super) fn start(cx: &mut App) {
             });
         }
     });
-    cx.set_global(Host { _events: task, _windows_notices: watch, popup: None, dismiss: None });
+    cx.set_global(Host { _events: task, _windows_notices: watch, previews, popup: None, dismiss: None });
+}
+
+pub(super) fn preview(cx: &mut App) {
+    dismiss(cx);
+    if cx.has_global::<Host>() {
+        let _ = cx.global_mut::<Host>().previews.try_send((Signal::Preview, Instant::now()));
+    }
+}
+
+fn accepting_notifications(source: Source) -> bool {
+    match unsafe { SHQueryUserNotificationState() } {
+        Ok(state) if state == QUNS_ACCEPTS_NOTIFICATIONS => true,
+        Ok(state) => {
+            log::debug!("dock banner: Windows suppressed {source:?} (state {})", state.0);
+            false
+        }
+        Err(err) => {
+            log::warn!("dock banner: could not query Windows notification state for {source:?}: {err}");
+            false
+        }
+    }
 }
 
 pub(super) fn window_ids(cx: &App) -> Vec<WindowId> {
@@ -152,6 +230,10 @@ pub(super) fn shutdown(cx: &mut App) {
 
 fn same_window(win: WinRef) -> bool {
     WinRef::of(win.hwnd) == Some(win)
+}
+
+fn flash_is_current(win: WinRef) -> bool {
+    win.pid != std::process::id() && attention::wants(win.hwnd) && same_window(win)
 }
 
 fn wechat_name(name: &str) -> bool {
@@ -202,26 +284,23 @@ fn duplicate(recent: &mut HashMap<String, (Source, Instant)>, key: &str, source:
 }
 
 fn resolve(signal: Signal, pin: Option<PinnedApp>) -> Option<Notice> {
-    let (owner, target, source) = match signal {
-        Signal::Flash(win) if attention::wants(win.hwnd) => (win, Target::Window(win), Source::Flash),
-        Signal::Tray(tray) => (tray.owner, Target::Tray(tray), Source::Tray),
+    let source = signal.source();
+    let (owner, target) = match signal {
+        Signal::Flash(win) if flash_is_current(win) => (win, Target::Window(win)),
+        Signal::Tray(tray) => (tray.owner, Target::Tray(tray)),
         Signal::Windows(arrival) => {
             let pin = pin?;
-            // A windowed app can already use its usual Windows banner. Add the Dock fallback for the tray/idle pin.
-            if visible_pin(&pin).is_some() {
-                return None;
-            }
             let key = notice_key(Some(arrival.app.trim()), pin.exe.as_deref().map(Path::new), || arrival.app_id.to_lowercase());
             let name = Some(pin.name.clone());
-            return Some(Notice { target: Target::Pin(pin), name, key, source: Source::Windows });
+            return Some(Notice { target: Target::Pin(pin), name, key });
         }
-        Signal::Flash(_) => return None,
+        Signal::Flash(_) | Signal::Preview => return None,
     };
     if owner.pid == std::process::id() || !same_window(owner) {
         return None;
     }
-    // Tray-only notices supplement the ordinary windowed attention path. Never pop for each frame of a visible app's tray animation.
-    if source == Source::Tray && visible_owner(owner.pid).is_some() {
+    // An app can have a visible or minimized window and still ask for attention. Ignore an inferred flash only while the user is in it.
+    if source == Source::WeChatTrayFlash && WinRef::of(unsafe { GetForegroundWindow() }.0 as isize).is_some_and(|front| front.pid == owner.pid) {
         return None;
     }
     // A hidden window still identifies a real process. Its executable is enough for the name; don't inspect window/chat titles.
@@ -234,7 +313,7 @@ fn resolve(signal: Signal, pin: Option<PinnedApp>) -> Option<Notice> {
         _ => None,
     };
     let key = notice_key(name.as_deref(), path.as_deref().or(tray_exe), || format!("pid:{}", owner.pid));
-    Some(Notice { target, name, key, source })
+    Some(Notice { target, name, key })
 }
 
 fn prepare(notice: Notice, cx: &mut App) -> Option<(Popup, Rect, oneshot::Receiver<()>)> {
@@ -297,6 +376,11 @@ impl Banner {
     fn open(&mut self, cx: &mut Context<Self>) {
         let Some(target) = self.target.take() else { return };
         dismiss(cx);
+        if matches!(target, Target::Preview) {
+            rf_win::look::win::allow_any_foreground();
+            super::actions::run_rustyfiles(vec!["--settings=dock".to_string()]);
+            return;
+        }
         // The tray callback can delegate foreground permission from this input handler to the owner.
         if let Target::Tray(tray) = &target
             && tray_feed::open_notification(tray)
@@ -316,6 +400,7 @@ impl Banner {
                             launch::start(&pin.launch)
                         }
                     }
+                    Target::Preview => Ok(()),
                 };
                 if result.is_err() {
                     log::debug!("dock: could not open the notification's application");
@@ -345,14 +430,17 @@ impl Render for Banner {
         if self.target.is_none() {
             return div().size_full().into_any_element();
         }
-        let elapsed = self.shown_at.map_or(Duration::ZERO, |start| start.elapsed());
-        let offset = if elapsed < SLIDE_FOR && crate::settings::animations() {
-            if self.shown_at.is_some() {
+        let offset = self.shown_at.filter(|_| crate::settings::animations()).map_or(0.0, |start| {
+            let elapsed = start.elapsed();
+            if elapsed < SLIDE_FOR {
                 window.request_animation_frame();
             }
             slide_offset(elapsed, f32::from(window.viewport_size().height))
+        });
+        let hint = if matches!(self.target, Some(Target::Preview)) {
+            t!("Dock ayarlarını açmak için tıklayın")
         } else {
-            0.0
+            t!("Uygulamayı açmak için tıklayın")
         };
         let look = Look::of(Palette { mix: if self.dark { 0.0 } else { 1.0 } });
         let fill = crate::glass_watch::dock_panel_fill(look.dark, true);
@@ -394,7 +482,7 @@ impl Render for Banner {
                             .text_color(look.pal.text().hsla())
                             .child(self.name.clone().unwrap_or_else(|| t!("Uygulama bildirim gönderdi").into())),
                     )
-                    .child(div().truncate().text_size(px(12.0)).text_color(look.pal.text_secondary().hsla()).child(t!("Uygulamayı açmak için tıklayın"))),
+                    .child(div().truncate().text_size(px(12.0)).text_color(look.pal.text_secondary().hsla()).child(hint)),
             )
             .on_click(cx.listener(|this, _, _, cx| this.open(cx)));
         // Clip the slide to the popup so it cannot appear on a monitor above this one.
@@ -443,9 +531,9 @@ mod tests {
     #[test]
     fn close_cross_source_duplicates_are_filtered_but_distinct_arrivals_stay() {
         let now = Instant::now();
-        let mut recent = [("wechat".into(), (Source::Tray, now))].into();
+        let mut recent = [("wechat".into(), (Source::WeChatTrayFlash, now))].into();
         assert!(duplicate(&mut recent, "wechat", Source::Windows, now + Duration::from_secs(1)));
-        assert!(!duplicate(&mut recent, "wechat", Source::Tray, now + Duration::from_secs(1)));
+        assert!(!duplicate(&mut recent, "wechat", Source::WeChatTrayFlash, now + Duration::from_secs(1)));
         assert!(!duplicate(&mut recent, "mail", Source::Windows, now + Duration::from_secs(1)));
         assert!(!duplicate(&mut recent, "wechat", Source::Windows, now + Duration::from_secs(5)));
     }

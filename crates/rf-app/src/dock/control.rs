@@ -31,6 +31,8 @@ pub enum Command {
     /// A test run only (a dock started with `RUSTYFILES_TOASTS_FAKE`, whose notifications are made up): open or close the bell's
     /// panel. The bell itself follows the real pointer and buttons, so a script cannot press it.
     ToggleNotifications,
+    /// Requests the same preview as the bell's menu during an explicitly enabled test run.
+    PreviewNotification,
     /// "ping", the hello of a second `--dock` launch, or anything unknown: nothing to do.
     Nothing,
 }
@@ -40,6 +42,7 @@ pub fn parse_command(line: &str) -> Command {
         "stop" => Command::Stop,
         "reload" => Command::Reload,
         "notifications" if rf_win::toasts::fake_from_env().is_some() => Command::ToggleNotifications,
+        "notification-preview" if std::env::var_os("RUSTYFILES_DOCK_TEST").is_some_and(|v| v == "1") => Command::PreviewNotification,
         other => rf_win::dock::size_live::parse_message(other).map_or(Command::Nothing, Command::Size),
     }
 }
