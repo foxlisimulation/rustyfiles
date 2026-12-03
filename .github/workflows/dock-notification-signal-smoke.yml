@@ -1,0 +1,39 @@
+name: Verify Windows Dock notification signals
+
+on:
+  push:
+    branches: [build/dock-notifications-windows]
+    paths: [.github/workflows/dock-notification-signal-smoke.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  windows-notification-signals:
+    if: github.repository == 'foxlisimulation/rustyfiles'
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts/dock-notification-signal-smoke.ps1
+          sparse-checkout-cone-mode: false
+      - name: Download and verify the published Windows preview
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri 'https://github.com/foxlisimulation/rustyfiles/releases/download/dock-notifications-v3-ad5bc53/RustyFiles-Dock-Notifications-v3-Windows-x64-Portable.zip' -OutFile preview.zip
+          if ((Get-FileHash -Algorithm SHA256 -LiteralPath preview.zip).Hash -ne '02cf7eafcb6420865c2b1665c4edc6ff7e3ebb0a07ab46e3d58e1dc5425ca15d') { throw 'Preview ZIP SHA-256 mismatch' }
+          Expand-Archive -LiteralPath preview.zip -DestinationPath preview
+      - name: Observe the taskbar and tray signals
+        shell: pwsh
+        run: ./.github/scripts/dock-notification-signal-smoke.ps1 -Exe preview/current/rustyfiles.exe -OutputDir dock-notification-smoke -RequireInteractive -ObserveSuppressedSignals
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: rustyfiles-dock-notification-signals
+          path: |
+            dock-notification-smoke/result.json
+            dock-notification-smoke/rustyfiles.log
+          retention-days: 3
+          if-no-files-found: ignore
