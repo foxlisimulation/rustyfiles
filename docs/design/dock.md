@@ -1031,6 +1031,8 @@ setting switched on while the dock runs needs no special case.
 
 Windows draws its own notification banners and handles their clicks. When a background app
 flashes its taskbar button, the Dock can also show a six-second banner with the app's name.
+It slides down into the upper-right corner of the primary monitor. With animations off,
+it appears there immediately.
 Click it to bring the flashing window to the foreground, including restoring it if minimized.
 The banner leaves the focused window alone until clicked. The flash supplies a window handle,
 so the banner can take you to the app and displays no message text.
