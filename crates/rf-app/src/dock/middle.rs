@@ -641,6 +641,10 @@ impl MiddleIsland {
         (self.pins.clone(), self.pins_loaded)
     }
 
+    pub(super) fn pins(&self) -> &[PinnedApp] {
+        &self.pins
+    }
+
     /// The icon of item `ix` for a picture `logical_px` wide in a window at the monitor's scale (the preview and the menu draw it at
     /// their own sizes), if it has been loaded: the kept picture nearest above that size, so it is not reduced by much.
     fn icon_for(&self, ix: usize, logical_px: f32, cx: &App) -> Option<std::sync::Arc<RenderImage>> {

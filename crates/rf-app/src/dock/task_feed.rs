@@ -27,7 +27,7 @@ const FRESH: Duration = Duration::from_secs(1);
 
 struct Feed {
     listeners: Vec<UnboundedSender<()>>,
-    attention_listeners: Vec<Sender<WinRef>>,
+    attention_listeners: Vec<Sender<Flash>>,
     /// Kept for as long as the process lives: the watch stops when this is dropped.
     watch: Option<TaskWatch>,
 }
@@ -59,8 +59,14 @@ pub fn subscribe(tx: UnboundedSender<()>) {
     rf_win::dock::attention::start(publish_change);
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct Flash {
+    pub win: WinRef,
+    pub received: Instant,
+}
+
 /// A new request for attention from a background window. Repeated flashes are handled by the shell listener.
-pub(super) fn subscribe_attention() -> Receiver<WinRef> {
+pub(super) fn subscribe_attention() -> Receiver<Flash> {
     let (tx, rx) = mpsc::channel(16);
     FEED.lock().unwrap_or_else(|p| p.into_inner()).attention_listeners.push(tx);
     rf_win::dock::attention::start(publish_change);
@@ -76,7 +82,7 @@ fn on_change(changes: Changes) {
 }
 
 fn publish_change(flashed: Option<isize>) {
-    let target = flashed.and_then(WinRef::of);
+    let target = flashed.and_then(WinRef::of).map(|win| Flash { win, received: Instant::now() });
     EVENTS.fetch_add(1, Ordering::SeqCst);
     {
         let mut feed = FEED.lock().unwrap_or_else(|p| p.into_inner());

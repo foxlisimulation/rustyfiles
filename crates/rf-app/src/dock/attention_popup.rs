@@ -1,18 +1,24 @@
-//! A clickable banner for a background window that flashed its taskbar button. Windows still draws and handles its own toasts.
+//! Clickable Dock banners for background windows, tray notices and Windows notifications from idle pinned apps.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
-use futures::StreamExt;
-use futures::channel::oneshot;
+use futures::{StreamExt, stream};
+use futures::channel::{mpsc, oneshot};
 use gpui_kit::assets::IconName as L;
 use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::*;
 use rf_win::dock::layout::{self, Rect};
-use rf_win::dock::{attention, island, panel as geo, spring, winops::WinRef};
+use rf_win::dock::{Launch, PinnedApp, attention, island, launch, model, panel as geo, spring, winops::WinRef};
+use rf_win::sysstatus::Subscription;
+use rf_win::toasts::listener::{self, Arrival};
 use rf_win::switcher::activate::{self, Win32Ops};
 use windows::Win32::UI::Shell::{QUNS_ACCEPTS_NOTIFICATIONS, SHQueryUserNotificationState};
 
 use super::host::{self, MonId};
+use super::tray_feed::{self, TrayNotification};
 use super::{look::Palette, panel_parts::Look, popup_win};
 use crate::t;
 
@@ -20,6 +26,34 @@ const SIZE: (f32, f32) = (312.0, 64.0);
 const MARGIN: f32 = 12.0;
 const SLIDE_FOR: Duration = Duration::from_millis(220);
 const VISIBLE_FOR: Duration = Duration::from_secs(6);
+const FRESH_FOR: Duration = Duration::from_secs(15);
+const DUPLICATE_FOR: Duration = Duration::from_secs(4);
+
+enum Signal {
+    Flash(WinRef),
+    Tray(TrayNotification),
+    Windows(Arrival),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Source {
+    Flash,
+    Tray,
+    Windows,
+}
+
+enum Target {
+    Window(WinRef),
+    Tray(TrayNotification),
+    Pin(PinnedApp),
+}
+
+struct Notice {
+    target: Target,
+    name: Option<String>,
+    key: String,
+    source: Source,
+}
 
 #[derive(Clone, Copy)]
 struct Popup {
@@ -29,6 +63,7 @@ struct Popup {
 
 struct Host {
     _events: Task<()>,
+    _windows_notices: Subscription,
     popup: Option<Popup>,
     dismiss: Option<oneshot::Sender<()>>,
 }
@@ -36,21 +71,45 @@ struct Host {
 impl Global for Host {}
 
 pub(super) fn start(cx: &mut App) {
-    let mut events = super::task_feed::subscribe_attention();
+    let flashes = super::task_feed::subscribe_attention().map(|f| (Signal::Flash(f.win), f.received));
+    let tray = tray_feed::subscribe_notifications().map(|n| {
+        let received = n.received;
+        (Signal::Tray(n), received)
+    });
+    let (tx, windows) = mpsc::channel(8);
+    let tx = RefCell::new(tx);
+    let watch = listener::watch_arrivals(move |n| {
+        let _ = tx.borrow_mut().try_send((Signal::Windows(n), Instant::now()));
+    });
+    let mut events = stream::select(stream::select(flashes, tray), windows);
     let task = cx.spawn(async move |cx| {
+        let mut recent = HashMap::new();
         // A banner keeps its target until it closes, even when a second app flashes while the user is clicking it.
-        while let Some(win) = events.next().await {
-            if !cx.update(|cx| available(win, cx)) {
+        while let Some((signal, received)) = events.next().await {
+            if received.elapsed() > FRESH_FOR || cx.update(|cx| host::any_fullscreen(cx)) {
                 continue;
             }
-            let name = cx.background_executor().spawn(async move { app_name(win) }).await;
-            let Some((popup, rect, dismissed)) = cx.update(|cx| prepare(win, name, cx)) else { continue };
+            let pin = match &signal {
+                Signal::Windows(n) => {
+                    let Some(pin) = cx.update(|cx| pin_for_arrival(n, cx)) else { continue };
+                    Some(pin)
+                }
+                _ => None,
+            };
+            let Some(notice) = cx.background_executor().spawn(async move { resolve(signal, pin) }).await else { continue };
+            if received.elapsed() > FRESH_FOR || duplicate(&mut recent, &notice.key, notice.source, received) {
+                continue;
+            }
+            let source = notice.source;
+            let key = notice.key.clone();
+            let Some((popup, rect, dismissed)) = cx.update(|cx| prepare(notice, cx)) else { continue };
             // Draw the new contents before uncovering the window, just as the tray tooltip does.
             let _ = popup.handle.update(cx, |_, window, _| window.refresh());
             cx.background_executor().timer(Duration::from_millis(17)).await;
-            let ready = cx.update(|cx| available(win, cx) && cx.try_global::<Host>().is_some_and(|h| h.dismiss.is_some()));
+            let ready = cx.update(|cx| !host::any_fullscreen(cx) && cx.try_global::<Host>().is_some_and(|h| h.dismiss.is_some()));
             let accepting_notifications = ready && unsafe { SHQueryUserNotificationState() }.is_ok_and(|state| state == QUNS_ACCEPTS_NOTIFICATIONS);
             if accepting_notifications && geo::show_at(popup.hwnd, rect) {
+                recent.insert(key, (source, received));
                 let _ = popup.handle.update(cx, |view, _, cx| {
                     view.shown_at = Some(Instant::now());
                     cx.notify();
@@ -68,7 +127,7 @@ pub(super) fn start(cx: &mut App) {
             });
         }
     });
-    cx.set_global(Host { _events: task, popup: None, dismiss: None });
+    cx.set_global(Host { _events: task, _windows_notices: watch, popup: None, dismiss: None });
 }
 
 pub(super) fn window_ids(cx: &App) -> Vec<WindowId> {
@@ -91,18 +150,95 @@ pub(super) fn shutdown(cx: &mut App) {
     }
 }
 
-fn available(win: WinRef, cx: &App) -> bool {
-    win.pid != std::process::id() && !host::any_fullscreen(cx) && attention::wants(win.hwnd) && win.is_still()
+fn same_window(win: WinRef) -> bool {
+    WinRef::of(win.hwnd) == Some(win)
 }
 
-/// Only the executable's name/description is read. A window title can contain chat or document text.
-fn app_name(win: WinRef) -> Option<String> {
-    let exe = rf_win::tasklist::process_exe_path(win.pid)?;
-    rf_win::pe::info(&exe).and_then(|i| i.product.or(i.description)).or_else(|| exe.file_stem().map(|stem| stem.to_string_lossy().into_owned()))
+fn wechat_name(name: &str) -> bool {
+    name == "微信" || ["wechat", "weixin", "wechat.exe", "weixin.exe"].iter().any(|n| name.eq_ignore_ascii_case(n))
 }
 
-fn prepare(win: WinRef, name: Option<String>, cx: &mut App) -> Option<(Popup, Rect, oneshot::Receiver<()>)> {
-    if !available(win, cx) {
+fn pin_matches_arrival(pin: &PinnedApp, arrival: &Arrival) -> bool {
+    let id = arrival.app_id.trim();
+    if !id.is_empty() && [pin.aumid.as_deref(), pin.exe.as_deref()].into_iter().flatten().any(|k| k.eq_ignore_ascii_case(id)) {
+        return true;
+    }
+    // Some classic WeChat builds register a notification name that differs from their executable and shortcut identity.
+    wechat_name(arrival.app.trim())
+        && pin.exe.as_deref().is_some_and(|p| p.rsplit(['\\', '/']).next().is_some_and(wechat_name))
+}
+
+fn pin_for_arrival(arrival: &Arrival, cx: &App) -> Option<PinnedApp> {
+    host::middle_island_on(MonId::HOME, cx)?.read(cx).pins().iter().find(|pin| pin_matches_arrival(pin, arrival)).cloned()
+}
+
+fn visible_pin(pin: &PinnedApp) -> Option<WinRef> {
+    rf_win::dock::identity::running_groups()
+        .into_iter()
+        .filter(|(key, tasks)| model::pin_matches(pin, key, tasks))
+        .flat_map(|(_, tasks)| tasks)
+        .map(|t| WinRef { hwnd: t.hwnd, pid: t.pid })
+        .find(WinRef::is_still)
+}
+
+fn visible_owner(pid: u32) -> Option<WinRef> {
+    rf_win::tasklist::tasks().into_iter().filter(|t| t.pid == pid).map(|t| WinRef { hwnd: t.hwnd, pid }).find(WinRef::is_still)
+}
+
+fn notice_key(name: Option<&str>, program: Option<&Path>, fallback: impl FnOnce() -> String) -> String {
+    let exe = program.and_then(Path::file_name).and_then(|e| e.to_str());
+    if name.is_some_and(wechat_name) || exe.is_some_and(wechat_name) {
+        "wechat".into()
+    } else {
+        name.filter(|n| !n.is_empty()).map(str::to_lowercase).unwrap_or_else(fallback)
+    }
+}
+
+fn duplicate(recent: &mut HashMap<String, (Source, Instant)>, key: &str, source: Source, received: Instant) -> bool {
+    recent.retain(|_, (_, previous)| received.saturating_duration_since(*previous) <= DUPLICATE_FOR);
+    recent.get(key).is_some_and(|(other, previous)| {
+        *other != source && received.max(*previous).duration_since(received.min(*previous)) <= DUPLICATE_FOR
+    })
+}
+
+fn resolve(signal: Signal, pin: Option<PinnedApp>) -> Option<Notice> {
+    let (owner, target, source) = match signal {
+        Signal::Flash(win) if attention::wants(win.hwnd) => (win, Target::Window(win), Source::Flash),
+        Signal::Tray(tray) => (tray.owner, Target::Tray(tray), Source::Tray),
+        Signal::Windows(arrival) => {
+            let pin = pin?;
+            // A windowed app can already use its usual Windows banner. Add the Dock fallback for the tray/idle pin.
+            if visible_pin(&pin).is_some() {
+                return None;
+            }
+            let key = notice_key(Some(arrival.app.trim()), pin.exe.as_deref().map(Path::new), || arrival.app_id.to_lowercase());
+            let name = Some(pin.name.clone());
+            return Some(Notice { target: Target::Pin(pin), name, key, source: Source::Windows });
+        }
+        Signal::Flash(_) => return None,
+    };
+    if owner.pid == std::process::id() || !same_window(owner) {
+        return None;
+    }
+    // Tray-only notices supplement the ordinary windowed attention path. Never pop for each frame of a visible app's tray animation.
+    if source == Source::Tray && visible_owner(owner.pid).is_some() {
+        return None;
+    }
+    // A hidden window still identifies a real process. Its executable is enough for the name; don't inspect window/chat titles.
+    let path = rf_win::tasklist::process_exe_path(owner.pid);
+    let name = path.as_deref().and_then(|exe| {
+        rf_win::pe::info(exe).and_then(|i| i.product.or(i.description)).or_else(|| exe.file_stem().map(|s| s.to_string_lossy().into_owned()))
+    });
+    let tray_exe = match &target {
+        Target::Tray(tray) => Some(Path::new(&tray.owner_exe)),
+        _ => None,
+    };
+    let key = notice_key(name.as_deref(), path.as_deref().or(tray_exe), || format!("pid:{}", owner.pid));
+    Some(Notice { target, name, key, source })
+}
+
+fn prepare(notice: Notice, cx: &mut App) -> Option<(Popup, Rect, oneshot::Receiver<()>)> {
+    if host::any_fullscreen(cx) {
         return None;
     }
     let (scale, work) = host::home_work(cx)?;
@@ -125,8 +261,8 @@ fn prepare(win: WinRef, name: Option<String>, cx: &mut App) -> Option<(Popup, Re
     let dark = host::env_on(MonId::HOME, cx).dark;
     popup.handle
         .update(cx, |view, _, cx| {
-            view.win = Some(win);
-            view.name = name.map(SharedString::from);
+            view.target = Some(notice.target);
+            view.name = notice.name.map(SharedString::from);
             view.dark = dark;
             cx.notify();
         })
@@ -151,7 +287,7 @@ fn slide_offset(elapsed: Duration, height: f32) -> f32 {
 
 #[derive(Default)]
 struct Banner {
-    win: Option<WinRef>,
+    target: Option<Target>,
     name: Option<SharedString>,
     dark: bool,
     shown_at: Option<Instant>,
@@ -159,22 +295,54 @@ struct Banner {
 
 impl Banner {
     fn open(&mut self, cx: &mut Context<Self>) {
-        let Some(win) = self.win.take() else { return };
+        let Some(target) = self.target.take() else { return };
         dismiss(cx);
-        // Activation can wait for a minimized app to restore. Revalidate ownership immediately before doing it.
+        // The tray callback can delegate foreground permission from this input handler to the owner.
+        if let Target::Tray(tray) = &target
+            && tray_feed::open_notification(tray)
+        {
+            return;
+        }
         cx.background_executor()
             .spawn(async move {
-                if win.is_still() {
-                    activate::activate(&mut Win32Ops, win.hwnd);
+                let result = match target {
+                    Target::Window(win) => open_owner(win),
+                    Target::Tray(tray) => open_owner(tray.owner),
+                    Target::Pin(pin) => {
+                        if let Some(win) = visible_pin(&pin) {
+                            activate::activate(&mut Win32Ops, win.hwnd);
+                            Ok(())
+                        } else {
+                            launch::start(&pin.launch)
+                        }
+                    }
+                };
+                if result.is_err() {
+                    log::debug!("dock: could not open the notification's application");
                 }
             })
             .detach();
     }
 }
 
+fn open_owner(owner: WinRef) -> anyhow::Result<()> {
+    if !same_window(owner) {
+        return Ok(());
+    }
+    if let Some(win) = Some(owner).filter(WinRef::is_still).or_else(|| visible_owner(owner.pid)) {
+        activate::activate(&mut Win32Ops, win.hwnd);
+        return Ok(());
+    }
+    // A tray callback window can be hidden by design. Open its running program the same way as the saved Dock launcher.
+    if let Some(path) = rf_win::tasklist::process_exe_path(owner.pid).filter(|_| same_window(owner)) {
+        launch::start(&Launch::Exe { path, args: String::new() })?;
+    }
+    Ok(())
+}
+
 impl Render for Banner {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.win.is_none() {
+        if self.target.is_none() {
             return div().size_full().into_any_element();
         }
         let elapsed = self.shown_at.map_or(Duration::ZERO, |start| start.elapsed());
@@ -236,7 +404,8 @@ impl Render for Banner {
 
 #[cfg(test)]
 mod tests {
-    use super::{Duration, Rect, SLIDE_FOR, placement, slide_offset};
+    use super::{Arrival, Duration, Instant, Launch, Path, PinnedApp, Rect, SLIDE_FOR, Source, duplicate, notice_key, pin_matches_arrival, placement, slide_offset};
+    use rf_win::dock::IconSource;
 
     #[test]
     fn the_banner_respects_the_work_area_and_dpi() {
@@ -253,5 +422,31 @@ mod tests {
         assert!(partway > -64.0 && partway < 0.0);
         assert_eq!(slide_offset(SLIDE_FOR, 64.0), 0.0);
         assert_eq!(slide_offset(SLIDE_FOR * 2, 64.0), 0.0);
+    }
+
+    #[test]
+    fn a_notification_matches_the_pinned_application_by_identity() {
+        let path = Path::new(r"C:\Apps\Weixin.exe");
+        let pin = PinnedApp {
+            name: "微信".into(),
+            aumid: Some("Tencent.Weixin".into()),
+            exe: Some(path.to_string_lossy().into_owned()),
+            launch: Launch::Exe { path: path.into(), args: String::new() },
+            icon: IconSource::File(path.into()),
+        };
+        assert!(pin_matches_arrival(&pin, &Arrival { app_id: "tencent.weixin".into(), app: String::new() }));
+        assert!(pin_matches_arrival(&pin, &Arrival { app_id: "another-wechat-id".into(), app: "微信".into() }));
+        assert!(!pin_matches_arrival(&pin, &Arrival { app_id: "PhoneLink".into(), app: "Phone Link".into() }));
+        assert_eq!(notice_key(Some("微信"), Some(path), String::new), notice_key(Some("WeChat"), None, String::new));
+    }
+
+    #[test]
+    fn close_cross_source_duplicates_are_filtered_but_distinct_arrivals_stay() {
+        let now = Instant::now();
+        let mut recent = [("wechat".into(), (Source::Tray, now))].into();
+        assert!(duplicate(&mut recent, "wechat", Source::Windows, now + Duration::from_secs(1)));
+        assert!(!duplicate(&mut recent, "wechat", Source::Tray, now + Duration::from_secs(1)));
+        assert!(!duplicate(&mut recent, "mail", Source::Windows, now + Duration::from_secs(1)));
+        assert!(!duplicate(&mut recent, "wechat", Source::Windows, now + Duration::from_secs(5)));
     }
 }

@@ -32,19 +32,23 @@
 //! only the owner tells the two apart. The owner is part of what a snapshot is, so the strip is told when it changes.
 //!
 //! LOGGING: counts and outcomes, never a tip, a name or a path.
+//! A separate feed passes notification owners to the Dock banner. Only balloon events and repeated WeChat icon changes qualify.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
+use futures::channel::mpsc;
 use rf_win::dock::layout::Rect;
 use rf_win::dock::tray_order::StableId;
 use rf_win::dock::tray_strip::ClickKind;
 use rf_win::dock::tray_tip as rules;
+use rf_win::dock::winops::WinRef;
 use rf_win::tray_wire::click::{ClickOptions, HostEvent};
 use rf_win::tray_wire::{self as wire, IconKey as WireKey, Point};
+use rf_win::trayhost::model::Changes;
 use rf_win::trayhost::own_icons::{self, OwnButtons, Owner};
 use rf_win::trayhost::{ClickOutcome, ClickRequest, IconId, OwnerRef, Snapshot, TrayEvent, TrayView};
 
@@ -52,6 +56,23 @@ use super::tray_source::{Bitmap, IconKey, Subscription, TrayClick, TrayIcon, Tra
 
 /// The least time between two rebuilds of the snapshot.
 const GAP: Duration = Duration::from_millis(40);
+
+/// The signal that caused a Dock banner, and the tray gesture to deliver on the user's click.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TrayNotificationKind {
+    Balloon,
+    WeChatFlash,
+}
+
+/// A notification's identity only. Titles, tips and message text never leave the tray host through this feed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct TrayNotification {
+    pub owner: WinRef,
+    pub owner_exe: String,
+    pub kind: TrayNotificationKind,
+    pub received: Instant,
+    key: IconKey,
+}
 
 // ---------------------------------------------------------------- the host, as the feed sees it
 
@@ -399,6 +420,7 @@ struct Inner {
     seq: u64,
     subs: Vec<(u64, Arc<Slot>)>,
     next_sub: u64,
+    notifications: Vec<mpsc::Sender<TrayNotification>>,
     pump: Option<Pump>,
 }
 
@@ -454,6 +476,26 @@ impl Feed {
                 feed.lock().subs.retain(|(i, _)| *i != id);
             }
         })
+    }
+
+    fn subscribe_notifications(&self) -> mpsc::Receiver<TrayNotification> {
+        let (tx, rx) = mpsc::channel(16);
+        self.lock().notifications.push(tx);
+        rx
+    }
+
+    fn publish_notifications(&self, epoch: u32, notifications: Vec<TrayNotification>) {
+        if notifications.is_empty() {
+            return;
+        }
+        let mut g = self.lock();
+        if g.epoch != epoch || g.port.is_none() {
+            return;
+        }
+        for notification in notifications {
+            // A slow UI drops new notices when full, without delaying the tray pump.
+            g.notifications.retain_mut(|tx| !tx.try_send(notification.clone()).is_err_and(|e| e.is_disconnected()));
+        }
     }
 
     /// Stores `icons` (and their owners) as the new snapshot when they differ from the last one, and tells the subscribers. True when it
@@ -556,6 +598,27 @@ impl Feed {
         icon_was_there(outcome)
     }
 
+    fn open_notification(&self, notification: &TrayNotification) -> bool {
+        let (epoch, id) = split_key(notification.key);
+        let port = {
+            let g = self.lock();
+            if epoch != g.epoch {
+                return false;
+            }
+            g.port.clone()
+        };
+        let Some(port) = port else { return false };
+        let event = match notification.kind {
+            TrayNotificationKind::Balloon => HostEvent::BalloonClicked,
+            TrayNotificationKind::WeChatFlash => HostEvent::DoubleClick,
+        };
+        let (x, y) = rf_win::dock::panel::cursor().unwrap_or_default();
+        let at = Point { x, y };
+        let req = ClickRequest { id, event, cursor: at, icon_top_left: at, opts: ClickOptions::default() };
+        let owner = (notification.owner.hwnd, notification.owner.pid);
+        matches!(port.click(&req, owner), ClickOutcome::Sent(1..) | ClickOutcome::Failed { sent: 1.. })
+    }
+
     /// Tells the host where the icons are on the screen now.
     pub fn report_icon_rects(&self, rects: &[(IconKey, Rect)]) {
         let (port, current) = {
@@ -596,13 +659,132 @@ impl Drop for Attachment {
     }
 }
 
+#[derive(Default)]
+struct NotificationHints {
+    balloons: HashSet<IconId>,
+    image_changes: HashSet<IconId>,
+}
+
+impl NotificationHints {
+    fn from_events(events: impl IntoIterator<Item = TrayEvent>) -> Self {
+        let mut hints = Self::default();
+        for event in events {
+            match event {
+                TrayEvent::Balloon(id) => {
+                    hints.balloons.insert(id);
+                }
+                TrayEvent::Changed(id, changes) if changes.has(Changes::OWNER) => {
+                    // A GUID can be taken over. A pending event for the old owner must not announce the new one.
+                    hints.balloons.remove(&id);
+                    hints.image_changes.remove(&id);
+                }
+                TrayEvent::Changed(id, changes) if changes.has(Changes::IMAGE) => {
+                    hints.image_changes.insert(id);
+                }
+                _ => {}
+            }
+        }
+        hints
+    }
+}
+
+const FLASH_WINDOW: Duration = Duration::from_millis(2500);
+const FLASH_QUIET: Duration = Duration::from_secs(3);
+
+#[derive(Default)]
+struct FlashBurst {
+    previous: [Option<Instant>; 2],
+    announced: bool,
+}
+
+impl FlashBurst {
+    /// Require three observations, one per pump batch. An icon installed or redrawn once never triggers a banner.
+    fn observe(&mut self, now: Instant) -> bool {
+        if self.previous[1].is_some_and(|last| now.saturating_duration_since(last) >= FLASH_QUIET) {
+            *self = Self::default();
+        }
+        let enough = self.previous[0].is_some_and(|first| now.saturating_duration_since(first) <= FLASH_WINDOW);
+        self.previous = [self.previous[1], Some(now)];
+        if enough && !self.announced {
+            self.announced = true;
+            return true;
+        }
+        false
+    }
+
+    fn announced_by_balloon(&mut self, now: Instant) {
+        self.previous = [None, Some(now)];
+        self.announced = true;
+    }
+}
+
+struct IconNotifications {
+    owner: WinRef,
+    balloon_seq: Option<u64>,
+    flash: FlashBurst,
+}
+
+impl IconNotifications {
+    fn new(owner: WinRef) -> Self {
+        Self { owner, balloon_seq: None, flash: FlashBurst::default() }
+    }
+}
+
+#[derive(Default)]
+struct NotificationTracker(HashMap<IconId, IconNotifications>);
+
+impl NotificationTracker {
+    fn take(&mut self, snapshot: &Snapshot, hints: &NotificationHints, epoch: u32, now: Instant, owner_of: impl Fn(isize) -> Option<WinRef>) -> Vec<TrayNotification> {
+        if hints.balloons.is_empty() && hints.image_changes.is_empty() {
+            return Vec::new();
+        }
+        // Preserve the deduplication state only for icons still in this host's bounded model.
+        self.0.retain(|id, _| snapshot.icons.iter().any(|icon| icon.id == *id));
+        let mut out = Vec::new();
+        for icon in &snapshot.icons {
+            // The host only stores balloons and emits their event for a nonempty NIF_INFO request.
+            let balloon_seq = icon.balloon.as_ref().filter(|_| hints.balloons.contains(&icon.id)).map(|b| b.seq);
+            let wechat_image = hints.image_changes.contains(&icon.id)
+                && ["weixin.exe", "wechat.exe"].iter().any(|exe| icon.owner_exe.eq_ignore_ascii_case(exe));
+            if balloon_seq.is_none() && !wechat_image {
+                continue;
+            }
+            // Tray owners may be hidden. Check window and process identity, not visibility.
+            let owner = WinRef { hwnd: icon.hwnd_handle(), pid: icon.owner_pid };
+            let Some(key) = compose_key(epoch, icon.id) else { continue };
+            if owner.pid == 0 || owner_of(owner.hwnd) != Some(owner) {
+                continue;
+            }
+            let state = self.0.entry(icon.id).or_insert_with(|| IconNotifications::new(owner));
+            if state.owner != owner {
+                *state = IconNotifications::new(owner);
+            }
+            let kind = if let Some(seq) = balloon_seq.filter(|&seq| state.balloon_seq != Some(seq)) {
+                state.balloon_seq = Some(seq);
+                state.flash.announced_by_balloon(now);
+                TrayNotificationKind::Balloon
+            } else if wechat_image && state.flash.observe(now) {
+                TrayNotificationKind::WeChatFlash
+            } else {
+                continue;
+            };
+            out.push(TrayNotification { owner, owner_exe: icon.owner_exe.clone(), kind, received: now, key });
+        }
+        out
+    }
+}
+
 fn run_pump(feed: Arc<Feed>, port: Arc<dyn HostPort>, events: Receiver<TrayEvent>, quit: Receiver<()>, paths: Box<dyn PathResolver>, gap: Duration, epoch: u32) {
     let mut conv = Converter::new(paths).with_epoch(epoch);
     // (what the strip is made of, as counts: said in the log when it changes, so that a run tells whether the duplicate rule found
     // anything (`left_out`) and how many icons are Explorer's own or carry a GUID, which is what the rule goes by)
     let mut said = FeedCounts::default();
-    let mut rebuild = |conv: &mut Converter| {
-        let icons = conv.convert(&port.snapshot());
+    let mut tracker = NotificationTracker::default();
+    let mut rebuild = |conv: &mut Converter, hints: NotificationHints| {
+        let snapshot = port.snapshot();
+        let notifications = tracker.take(&snapshot, &hints, epoch, Instant::now(), WinRef::of);
+        feed.publish_notifications(epoch, notifications);
+        let icons = conv.convert(&snapshot);
         if conv.counts() != said {
             said = conv.counts();
             let FeedCounts { shown, with_guid, of_explorer, left_out } = said;
@@ -610,25 +792,23 @@ fn run_pump(feed: Arc<Feed>, port: Arc<dyn HostPort>, events: Receiver<TrayEvent
         }
         feed.publish(icons, conv.owners());
     };
-    rebuild(&mut conv);
+    rebuild(&mut conv, NotificationHints::default());
     loop {
         // the rate limit, after EVERY rebuild (the first one too): hints that come during the gap wait in the queue and are the next one
         match quit.recv_timeout(gap) {
             Err(RecvTimeoutError::Timeout) => {}
             _ => return,
         }
-        crossbeam_channel::select! {
+        let first = crossbeam_channel::select! {
             recv(quit) -> _ => return,
             recv(events) -> msg => {
-                if msg.is_err() {
-                    // (the host's queue is gone: nothing more will come)
-                    return;
-                }
+                let Ok(event) = msg else { return };
+                event
             }
-        }
+        };
         // everything queued is one rebuild; hints are read BEFORE the model so that a change that lands meanwhile wakes us again
-        while events.try_recv().is_ok() {}
-        rebuild(&mut conv);
+        let hints = NotificationHints::from_events(std::iter::once(first).chain(events.try_iter()));
+        rebuild(&mut conv, hints);
     }
 }
 
@@ -650,6 +830,15 @@ pub(super) fn snapshot() -> Option<TraySnapshot> {
 
 pub(super) fn subscribe(on_change: Callback) -> Subscription {
     global().subscribe(on_change)
+}
+
+pub(super) fn subscribe_notifications() -> mpsc::Receiver<TrayNotification> {
+    global().subscribe_notifications()
+}
+
+/// Called on the UI thread that received the banner click. The host checks that the icon still has the same owner.
+pub(super) fn open_notification(notification: &TrayNotification) -> bool {
+    global().open_notification(notification)
 }
 
 pub(super) fn deliver_click(key: IconKey, click: TrayClick) -> bool {
@@ -997,6 +1186,77 @@ mod tests {
         host.set_tip(a.as_ref(), "marker");
         wait_for(&feed, &rx, |s| s.as_ref().is_some_and(|s| s.icons[0].tip == "marker"));
         assert!(rx.try_iter().count() <= 1, "the balloons alone woke nobody; the tip change woke at most once");
+    }
+
+    #[test]
+    fn a_balloon_is_sent_once_for_its_live_owner_and_clicks_through_to_it() {
+        use rf_win::tray_wire::click::ev;
+
+        let feed = Feed::new();
+        let host = FakeHost::new(false);
+        let app = spec(1, 7, 10, "chat.exe", "");
+        host.add(&app);
+        host.balloon(app.as_ref());
+        let hints = NotificationHints::from_events(host.events.try_iter());
+        let mut tracker = NotificationTracker::default();
+        let snapshot = host.view.snapshot();
+        let now = Instant::now();
+        let owner = WinRef { hwnd: 1, pid: 10 };
+        let owner_of = |hwnd| (hwnd == owner.hwnd).then_some(owner);
+        let _att = attach_fake(&feed, &host, table(&[]).0);
+        let epoch = feed.lock().epoch;
+        assert!(tracker.take(&snapshot, &hints, epoch, now, |_| None).is_empty());
+        let mut notices = tracker.take(&snapshot, &hints, epoch, now, owner_of);
+        assert_eq!(notices.len(), 1);
+        let notice = notices.pop().unwrap();
+        assert_eq!((notice.owner, notice.kind, notice.received), (owner, TrayNotificationKind::Balloon, now));
+        assert!(tracker.take(&snapshot, &hints, epoch, now, owner_of).is_empty());
+
+        assert!(feed.open_notification(&notice));
+        assert_eq!(host.sent(), vec![(1, 0x8005, 7, ev::NIN_BALLOONUSERCLICK as isize)]);
+        host.delete(app.as_ref());
+        assert!(!feed.open_notification(&notice));
+        assert_eq!(host.sent().len(), 1);
+    }
+
+    #[test]
+    fn only_repeated_wechat_image_changes_announce_a_tray_flash() {
+        let host = FakeHost::new(false);
+        let wechat = spec(1, 1, 10, "Weixin.exe", "");
+        let other = spec(2, 2, 20, "other.exe", "");
+        host.add(&wechat);
+        host.add(&other);
+        let mut tracker = NotificationTracker::default();
+        let now = Instant::now();
+        let owner_of = |hwnd| Some(WinRef { hwnd, pid: if hwnd == 1 { 10 } else { 20 } });
+        let mut collect = |ms| {
+            let hints = NotificationHints::from_events(host.events.try_iter());
+            tracker.take(&host.view.snapshot(), &hints, 1, now + Duration::from_millis(ms), owner_of)
+        };
+
+        for n in 0..3u8 {
+            host.set_tip(wechat.as_ref(), &n.to_string());
+            host.set_picture(other.as_ref(), &pic(1, 1, n, 0, 0, 255));
+            assert!(collect(u64::from(n) * 300).is_empty(), "tips and other programs do not trigger a notice");
+        }
+        for n in 0..3u8 {
+            host.set_picture(wechat.as_ref(), &pic(1, 1, n, 0, 0, 255));
+        }
+        assert!(collect(900).is_empty(), "changes in one batch only count as one observation");
+        host.set_picture(wechat.as_ref(), &pic(1, 1, 3, 0, 0, 255));
+        assert!(collect(1200).is_empty());
+        host.set_picture(wechat.as_ref(), &pic(1, 1, 4, 0, 0, 255));
+        let notices = collect(1500);
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].kind, TrayNotificationKind::WeChatFlash);
+        assert_eq!(notices[0].owner, WinRef { hwnd: 1, pid: 10 });
+        host.set_picture(wechat.as_ref(), &pic(1, 1, 5, 0, 0, 255));
+        assert!(collect(1800).is_empty(), "a continuing burst stays quiet");
+
+        for n in 6..9u8 {
+            host.set_picture(wechat.as_ref(), &pic(1, 1, n, 0, 0, 255));
+            assert_eq!(collect(4900 + u64::from(n - 6) * 300).len(), usize::from(n == 8));
+        }
     }
 
     #[test]
